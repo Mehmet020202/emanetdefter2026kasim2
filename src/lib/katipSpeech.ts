@@ -65,6 +65,8 @@ export function mapSpeechErrorToTurkish(errorCode: string): string {
       return 'Mikrofon cihazı bulunamadı veya şu anda başka bir uygulama tarafından kullanılıyor.';
     case 'network':
       return 'Ses tanıma servisi için ağ bağlantısı sağlanamadı.';
+    case 'language-not-supported':
+      return 'Cihazınızda Türkçe ses tanıma dili etkin değil. Komutlarınızı yazılı olarak girebilirsiniz.';
     case 'aborted':
       return 'Sesli dinleme durduruldu.';
     default:
@@ -102,22 +104,33 @@ export function startTurkishVoiceRecognition(
   recognition.maxAlternatives = 1;
 
   let finalizedText = '';
+  let lastInterimText = '';
   let deliveredFinal = false;
+  let hadError = false;
+  let intentionallyStopped = false;
+  let ended = false;
 
   recognition.onresult = (event) => {
+    if (ended || deliveredFinal) return;
     let interim = '';
+    const nextFinalParts: string[] = [];
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const result = event.results[i];
-      const transcript = result?.[0]?.transcript || '';
+      const transcript = (result?.[0]?.transcript || '').trim();
+      if (!transcript) continue;
       if (result?.isFinal) {
-        finalizedText = `${finalizedText} ${transcript}`.trim();
+        nextFinalParts.push(transcript);
       } else {
         interim = `${interim} ${transcript}`.trim();
       }
     }
 
-    if (interim && callbacks.onInterim) {
-      callbacks.onInterim(`${finalizedText} ${interim}`.trim());
+    if (nextFinalParts.length > 0) {
+      finalizedText = `${finalizedText} ${nextFinalParts.join(' ')}`.trim();
+      lastInterimText = '';
+    } else if (interim) {
+      lastInterimText = `${finalizedText} ${interim}`.trim();
+      callbacks.onInterim?.(lastInterimText);
     }
 
     if (finalizedText && !deliveredFinal) {
@@ -127,13 +140,21 @@ export function startTurkishVoiceRecognition(
   };
 
   recognition.onerror = (event) => {
+    if (ended) return;
+    if (intentionallyStopped && event.error === 'aborted') {
+      return;
+    }
+    hadError = true;
     callbacks.onError(mapSpeechErrorToTurkish(event.error));
   };
 
   recognition.onend = () => {
-    if (finalizedText && !deliveredFinal) {
+    if (ended) return;
+    ended = true;
+    const candidate = finalizedText || (!hadError && intentionallyStopped ? lastInterimText : '');
+    if (candidate && !deliveredFinal) {
       deliveredFinal = true;
-      callbacks.onFinal(finalizedText);
+      callbacks.onFinal(candidate);
     }
     callbacks.onEnd?.();
   };
@@ -141,8 +162,23 @@ export function startTurkishVoiceRecognition(
   recognition.start();
 
   return {
-    stop: () => recognition.stop(),
-    abort: () => (recognition.abort ? recognition.abort() : recognition.stop()),
+    stop: () => {
+      intentionallyStopped = true;
+      try {
+        recognition.stop();
+      } catch {
+        // Ignore stop errors if session already ended
+      }
+    },
+    abort: () => {
+      intentionallyStopped = true;
+      try {
+        if (recognition.abort) recognition.abort();
+        else recognition.stop();
+      } catch {
+        // Ignore abort errors
+      }
+    },
   };
 }
 

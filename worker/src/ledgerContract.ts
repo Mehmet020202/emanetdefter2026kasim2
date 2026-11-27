@@ -111,6 +111,8 @@ export type LedgerCommand =
       kind: 'backup_import';
       clientMutationId: string;
       payload: {
+        version?: string;
+        exportedAt?: string;
         customers: Record<string, Customer>;
         emanets: Record<string, EmanetRecord>;
         debts: Record<string, DebtRecord>;
@@ -122,6 +124,7 @@ export type LedgerCommand =
 export interface LedgerCommandResult {
   ok: boolean;
   idempotentReplay?: boolean;
+  conflict?: boolean;
   status: 'completed' | 'rejected' | 'aborted_revoked' | 'barrier_blocked';
   message: string;
   recordId?: string;

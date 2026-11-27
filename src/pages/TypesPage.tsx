@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Edit2, Gem, Plus, Trash2 } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
 import { useToast } from '../contexts/ToastContext';
 import { normalizeTakipSekli } from '../lib/calculations';
+import { isDuplicateTypeName } from '../lib/validators';
 import { Modal } from '../components/Modal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import type { EmanetType, TakipSekli } from '../types';
@@ -26,6 +27,7 @@ export const TypesPage: React.FC = () => {
   const [aciklama, setAciklama] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
 
   const usageMap = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -58,11 +60,13 @@ export const TypesPage: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setErrorMsg(null);
     if (!isim.trim()) {
       setErrorMsg('Tür ismi zorunludur.');
       return;
     }
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       if (editingType) {
@@ -76,12 +80,14 @@ export const TypesPage: React.FC = () => {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Tür kaydedilemedi.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleConfirmDelete = async () => {
-    if (!deletingType) return;
+    if (!deletingType || submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       await deleteEmanetType(deletingType);
@@ -90,11 +96,14 @@ export const TypesPage: React.FC = () => {
     } catch (err) {
       toast.error('Silme hatası', err instanceof Error ? err.message : 'Tür silinemedi.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleAddStandardDefaults = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       const defaults: Array<{
@@ -110,12 +119,15 @@ export const TypesPage: React.FC = () => {
         { isim: 'Türk Lirası', takipSekli: 'TL', sembol: '₺', renk: '#1A1917', aciklama: 'Nakit TL emanet ve borç' },
       ];
       for (const item of defaults) {
-        await addEmanetType(item);
+        if (!isDuplicateTypeName(emanetTypes, item.isim)) {
+          await addEmanetType(item);
+        }
       }
       toast.success('Standart kuyumcu türleri eklendi');
     } catch (err) {
       toast.error('Ekleme hatası', err instanceof Error ? err.message : 'Türler eklenemedi.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

@@ -3,7 +3,8 @@ const EPSILON = 1e-6;
 export function roundAmount(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 0;
-  const rounded = Math.round((num + Number.EPSILON) * 1e6) / 1e6;
+  const eps = num >= 0 ? Number.EPSILON : -Number.EPSILON;
+  const rounded = Math.round((num + eps) * 1e6) / 1e6;
   return Math.abs(rounded) < EPSILON ? 0 : rounded;
 }
 

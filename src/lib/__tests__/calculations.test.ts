@@ -14,6 +14,7 @@ import {
   formatNumber,
   getMusteriNetBakiyeDurumu,
   normalizeTakipSekli,
+  roundAmount,
 } from '../calculations';
 import type { DebtRecord, EmanetRecord } from '../../types';
 
@@ -172,5 +173,14 @@ describe('calculations engine', () => {
     expect(formatDate('2026-05-10T10:00:00.000Z')).toMatch(/10\.05\.2026/);
     expect(formatDate('not-a-date')).toBe('-');
     expect(formatDateTime(1778400000000)).not.toBe('-');
+  });
+
+  it('keeps roundAmount symmetric on negative decimals and prevents -0 residuals', () => {
+    expect(Object.is(roundAmount(-0.1 - 0.2 + 0.3), -0)).toBe(false);
+    expect(roundAmount(-0.1 - 0.2 + 0.3)).toBe(0);
+    expect(roundAmount(-1.2345674)).toBe(-1.234567);
+    expect(roundAmount(1.2345676)).toBe(1.234568);
+    expect(roundAmount(-1e-8)).toBe(0);
+    expect(roundAmount(NaN)).toBe(0);
   });
 });

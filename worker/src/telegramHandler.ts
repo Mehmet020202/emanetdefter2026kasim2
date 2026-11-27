@@ -93,6 +93,8 @@ export function extractTelegramActor(update: TelegramUpdatePayload): {
   chatId: string;
   text?: string;
   hasVoiceOrAudio: boolean;
+  voiceFileId?: string;
+  voiceMimeType?: string;
   callbackQueryId?: string;
   callbackData?: string;
 } {
@@ -111,13 +113,17 @@ export function extractTelegramActor(update: TelegramUpdatePayload): {
 
   if (update.message) {
     const msg = update.message;
+    const media = msg.voice || msg.audio;
+    const defaultMime = msg.voice ? 'audio/ogg' : 'audio/mpeg';
     return {
       updateId: update.update_id,
       kind: 'message',
       fromId: String(msg.from?.id ?? ''),
       chatId: String(msg.chat?.id ?? ''),
       text: typeof msg.text === 'string' ? msg.text.trim() : undefined,
-      hasVoiceOrAudio: Boolean(msg.voice || msg.audio),
+      hasVoiceOrAudio: Boolean(media?.file_id),
+      voiceFileId: media?.file_id,
+      voiceMimeType: media?.mime_type || (media ? defaultMime : undefined),
     };
   }
 
@@ -226,4 +232,86 @@ export async function answerTelegramCallbackQuery(params: {
     }),
     signal: params.signal,
   });
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+export async function downloadTelegramFile(params: {
+  botToken: string;
+  baseUrl?: string;
+  fileId: string;
+  fallbackMimeType?: string;
+  maxBytes?: number;
+  fetchFn?: FetchLike;
+  signal?: AbortSignal;
+}): Promise<{ audioBase64: string; mimeType: string; sizeBytes: number }> {
+  const token = params.botToken.trim();
+  if (!token) {
+    throw new Error('TELEGRAM_BOT_TOKEN yapılandırılmamış.');
+  }
+  const cleanFileId = (params.fileId || '').trim();
+  if (!cleanFileId) {
+    throw new Error('Telegram ses dosya kimliği (file_id) bulunamadı.');
+  }
+  const baseUrl = (params.baseUrl || DEFAULT_TELEGRAM_API_BASE_URL).trim().replace(/\/+$/g, '');
+  const fetchFn = params.fetchFn ?? fetch;
+  const maxBytes = params.maxBytes ?? 5 * 1024 * 1024;
+
+  const metaRes = await fetchFn(
+    `${baseUrl}/bot${token}/getFile?file_id=${encodeURIComponent(cleanFileId)}`,
+    { method: 'GET', signal: params.signal },
+  );
+  if (!metaRes.ok) {
+    const errText = await metaRes.text().catch(() => '');
+    throw new Error(`Telegram ses dosyası bilgisi alınamadı (${metaRes.status}): ${errText}`);
+  }
+  const metaJson = (await metaRes.json()) as {
+    ok?: boolean;
+    result?: { file_path?: string; file_size?: number };
+  };
+  const filePath = metaJson.result?.file_path;
+  if (!metaJson.ok || !filePath) {
+    throw new Error('Telegram ses dosyası yolu (file_path) geçersiz.');
+  }
+  if (typeof metaJson.result?.file_size === 'number' && metaJson.result.file_size > maxBytes) {
+    throw new Error('Ses dosyası boyutu sınırı (5 MB) aşıyor.');
+  }
+
+  const cleanPath = filePath.replace(/^\/+/g, '');
+  const fileRes = await fetchFn(`${baseUrl}/file/bot${token}/${cleanPath}`, {
+    method: 'GET',
+    signal: params.signal,
+  });
+  if (!fileRes.ok) {
+    const errText = await fileRes.text().catch(() => '');
+    throw new Error(`Telegram ses dosyası indirilemedi (${fileRes.status}): ${errText}`);
+  }
+
+  const buffer = await fileRes.arrayBuffer();
+  if (buffer.byteLength === 0) {
+    throw new Error('İndirilen ses dosyası boş.');
+  }
+  if (buffer.byteLength > maxBytes) {
+    throw new Error('Ses dosyası boyutu sınırı (5 MB) aşıyor.');
+  }
+
+  const headerMime = fileRes.headers.get('content-type')?.split(';')[0]?.trim();
+  const mimeType =
+    headerMime && headerMime.startsWith('audio/')
+      ? headerMime
+      : params.fallbackMimeType || 'audio/ogg';
+
+  return {
+    audioBase64: bytesToBase64(new Uint8Array(buffer)),
+    mimeType,
+    sizeBytes: buffer.byteLength,
+  };
 }

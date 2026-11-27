@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -61,6 +61,7 @@ export const CustomerDetailPage: React.FC = () => {
   const [deletingTx, setDeletingTx] = useState<CombinedTransaction | null>(null);
   const [busyDelete, setBusyDelete] = useState(false);
   const [historyFilter, setHistoryFilter] = useState<'all' | 'emanet' | 'borc'>('all');
+  const deleteLockRef = useRef(false);
 
   const emanetBalances = useMemo(
     () => (customer ? calculateMusteriEmanetToplami(emanets, customer.id) : {}),
@@ -132,6 +133,8 @@ export const CustomerDetailPage: React.FC = () => {
   };
 
   const handleDeleteCustomer = async () => {
+    if (deleteLockRef.current) return;
+    deleteLockRef.current = true;
     setBusyDelete(true);
     try {
       await deleteCustomer(customer);
@@ -140,12 +143,14 @@ export const CustomerDetailPage: React.FC = () => {
     } catch (err) {
       toast.error('Silme hatası', err instanceof Error ? err.message : 'Müşteri silinemedi.');
     } finally {
+      deleteLockRef.current = false;
       setBusyDelete(false);
     }
   };
 
   const handleDeleteTransaction = async () => {
-    if (!deletingTx) return;
+    if (!deletingTx || deleteLockRef.current) return;
+    deleteLockRef.current = true;
     setBusyDelete(true);
     try {
       if (deletingTx.kategori === 'emanet') {
@@ -158,6 +163,7 @@ export const CustomerDetailPage: React.FC = () => {
     } catch (err) {
       toast.error('Silme hatası', err instanceof Error ? err.message : 'İşlem silinemedi.');
     } finally {
+      deleteLockRef.current = false;
       setBusyDelete(false);
     }
   };

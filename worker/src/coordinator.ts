@@ -1,7 +1,13 @@
 import { normalizeTakipSekli, toPositiveAmount } from '../../src/lib/calculations.js';
 import {
+  foldTurkish,
   getNextCustomerSira,
   isDuplicateCustomerName,
+  isDuplicateTypeName,
+  sanitizeCustomerRecord,
+  sanitizeDebtRecord,
+  sanitizeEmanetRecord,
+  sanitizeEmanetTypeRecord,
   toIsoStringSafe,
   validateDebtPaymentAmount,
   validateReturnAmount,
@@ -316,6 +322,7 @@ export class KatipCoordinator {
     }
 
     const actionId = `ledger_${sanitizeRtdbKey(rawMutId)}`;
+    const commandFingerprint = await computeCommandFingerprint(command);
 
     return this.enqueueExclusive(async () => {
       try {
@@ -328,23 +335,48 @@ export class KatipCoordinator {
       }
 
       const existingWal = this.wal.getWalEntry(actionId);
-      if (existingWal?.status === 'COMPLETED') {
-        return {
-          ok: true,
-          idempotentReplay: true,
-          status: 'completed',
-          recordId: existingWal.deterministicRecordId,
-          epoch: existingWal.epoch,
-          message: 'Bu işlem daha önce tamamlandı (mükerrer yazım engellendi).',
-        };
-      }
-      if (existingWal?.status === 'ABORTED_REVOKED') {
-        return {
-          ok: false,
-          status: 'aborted_revoked',
-          epoch: existingWal.epoch,
-          message: existingWal.errorMessage || 'Bu işlem zaman aşımı bariyeri ile durdurulmuş.',
-        };
+      if (existingWal) {
+        const parsedExisting = safeParseJsonObject(existingWal.payloadJson);
+        const existingFingerprint =
+          typeof parsedExisting?.__commandFingerprint === 'string'
+            ? parsedExisting.__commandFingerprint
+            : null;
+
+        if (existingFingerprint && existingFingerprint !== commandFingerprint) {
+          return {
+            ok: false,
+            conflict: true,
+            status: 'rejected',
+            epoch: existingWal.epoch,
+            message:
+              'Aynı işlem kimliği (clientMutationId) farklı veri veya farklı işlem türüyle tekrar kullanılamaz.',
+          };
+        }
+
+        if (existingWal.status === 'COMPLETED') {
+          const replayRecordId =
+            typeof parsedExisting?.__resultRecordId === 'string'
+              ? parsedExisting.__resultRecordId
+              : existingWal.deterministicRecordId;
+          return {
+            ok: true,
+            idempotentReplay: true,
+            status: 'completed',
+            recordId: replayRecordId,
+            epoch: existingWal.epoch,
+            data: parsedExisting?.__responseData,
+            message: 'Bu işlem daha önce tamamlandı (mükerrer yazım engellendi).',
+          };
+        }
+
+        if (existingWal.status === 'ABORTED_REVOKED') {
+          return {
+            ok: false,
+            status: 'aborted_revoked',
+            epoch: existingWal.epoch,
+            message: existingWal.errorMessage || 'Bu işlem zaman aşımı bariyeri ile durdurulmuş.',
+          };
+        }
       }
 
       const epoch = this.wal.nextFencingEpoch(this.nowFn());
@@ -372,7 +404,10 @@ export class KatipCoordinator {
             operationType: command.kind,
             targetCollection: plan.targetCollection || 'customers',
             deterministicRecordId: plan.deterministicRecordId || actionId,
-            payloadJson: JSON.stringify({ commandKind: command.kind }),
+            payloadJson: JSON.stringify({
+              commandKind: command.kind,
+              __commandFingerprint: commandFingerprint,
+            }),
             status: 'FAILED',
             errorMessage: plan.reason,
             createdAt: nowMs,
@@ -387,12 +422,21 @@ export class KatipCoordinator {
           };
         }
 
+        const resultRecordId = plan.resultRecordId ?? plan.deterministicRecordId;
         const storedWalPayload =
           plan.writeMode === 'put'
-            ? (plan.recordPayload as Record<string, unknown>)
+            ? {
+                ...(plan.recordPayload as Record<string, unknown>),
+                __commandFingerprint: commandFingerprint,
+                __resultRecordId: resultRecordId,
+                __responseData: plan.responseData,
+              }
             : {
                 __writeMode: 'patch',
                 __mutationSentinelKey: plan.mutationSentinelKey,
+                __commandFingerprint: commandFingerprint,
+                __resultRecordId: resultRecordId,
+                __responseData: plan.responseData,
                 updates: plan.patchUpdates,
               };
 
@@ -449,7 +493,7 @@ export class KatipCoordinator {
             return {
               ok: true,
               status: 'completed',
-              recordId: plan.deterministicRecordId,
+              recordId: resultRecordId,
               epoch,
               message: plan.successMessage,
               data: plan.responseData,
@@ -479,7 +523,8 @@ export class KatipCoordinator {
             musteriId: plan.musteriId,
             operationType: command.kind,
             targetCollection: plan.targetCollection,
-            recordId: plan.deterministicRecordId,
+            recordId: resultRecordId,
+            sentinelKey: plan.writeMode === 'patch' ? plan.mutationSentinelKey : undefined,
             source: 'web_ledger',
             epoch,
             createdAt: new Date(this.nowFn()).toISOString(),
@@ -494,7 +539,7 @@ export class KatipCoordinator {
         return {
           ok: true,
           status: 'completed',
-          recordId: plan.deterministicRecordId,
+          recordId: resultRecordId,
           epoch,
           message: plan.successMessage,
           data: plan.responseData,
@@ -643,8 +688,77 @@ export class KatipCoordinator {
           };
         }
 
-        // Persist WRITING_RTDB synchronously to WAL before outbound PUT
-        this.wal.updateWalStatus(actionId, 'WRITING_RTDB', undefined, this.nowFn());
+        // Persist WRITING_RTDB synchronously to WAL before outbound PUT/PATCH
+        const isUpdatePatchOp =
+          pending.operationType === 'customer-update' || pending.operationType === 'type-update';
+        const sentinelKey = sanitizeRtdbKey(actionId);
+        let patchUpdates: Record<string, unknown> | null = null;
+
+        if (isUpdatePatchOp) {
+          const updateIso = new Date(this.nowFn()).toISOString();
+          if (pending.operationType === 'customer-update') {
+            const targetId = String(payload.id || pending.musteriId || '');
+            const liveCust = snapshot.customers.find((c) => c.id === targetId);
+            if (!liveCust) {
+              throw new Error('Güncellenecek müşteri bulunamadı.');
+            }
+            const mergedCustomer: Customer = {
+              ...liveCust,
+              ad: String(payload.ad ?? liveCust.ad).trim(),
+              soyad: String(payload.soyad ?? liveCust.soyad).trim(),
+              telefon: String(payload.telefon ?? liveCust.telefon ?? '').trim(),
+              email: String(payload.email ?? liveCust.email ?? '').trim(),
+              adres: String(payload.adres ?? liveCust.adres ?? '').trim(),
+              not: String(payload.not ?? liveCust.not ?? '').trim(),
+              id: liveCust.id,
+              sira: liveCust.sira,
+              createdAt: liveCust.createdAt,
+              updatedAt: updateIso,
+            };
+            patchUpdates = {
+              [`customers/${liveCust.id}`]: mergedCustomer,
+              [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: updateIso },
+            };
+          } else {
+            const targetId = String(payload.id || pending.musteriId || '');
+            const liveType = snapshot.emanetTypes.find((t) => t.id === targetId);
+            if (!liveType) {
+              throw new Error('Güncellenecek emanet/altın türü bulunamadı.');
+            }
+            const mergedType: EmanetType = {
+              ...liveType,
+              isim: String(payload.isim ?? liveType.isim).trim(),
+              takipSekli: normalizeTakipSekli(
+                (payload.takipSekli as string | undefined) ?? liveType.takipSekli,
+              ),
+              sembol: String(payload.sembol ?? liveType.sembol).trim() || liveType.sembol,
+              renk: String(payload.renk ?? liveType.renk).trim() || liveType.renk,
+              aciklama: String(payload.aciklama ?? liveType.aciklama ?? '').trim(),
+              id: liveType.id,
+              createdAt: liveType.createdAt,
+              updatedAt: updateIso,
+            };
+            patchUpdates = {
+              [`emanetTypes/${liveType.id}`]: mergedType,
+              [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: updateIso },
+            };
+          }
+
+          this.wal.upsertWalEntry({
+            ...walEntry,
+            deterministicRecordId: sentinelKey,
+            payloadJson: JSON.stringify({
+              __writeMode: 'patch',
+              __mutationSentinelKey: sentinelKey,
+              updates: patchUpdates,
+            }),
+            status: 'WRITING_RTDB',
+            updatedAt: this.nowFn(),
+          });
+        } else {
+          this.wal.updateWalStatus(actionId, 'WRITING_RTDB', undefined, this.nowFn());
+        }
+
         this.assertActiveEpoch(actionId, epoch);
 
         if (this.hooks.onBeforeFinancialPut) {
@@ -655,14 +769,23 @@ export class KatipCoordinator {
         }
 
         try {
-          await this.rtdb.putRecord(
-            this.uid,
-            pending.targetCollection,
-            pending.deterministicRecordId,
-            payload,
-            authToken,
-            controller.signal,
-          );
+          if (patchUpdates) {
+            await this.rtdb.patchUserPaths(
+              this.uid,
+              patchUpdates,
+              authToken,
+              controller.signal,
+            );
+          } else {
+            await this.rtdb.putRecord(
+              this.uid,
+              pending.targetCollection,
+              pending.deterministicRecordId,
+              payload,
+              authToken,
+              controller.signal,
+            );
+          }
         } catch (putErr) {
           // Uncertain write (timeout / network error / abort): enter UNCERTAIN_RECONCILING barrier
           this.wal.updateWalStatus(
@@ -915,8 +1038,283 @@ export function createSqliteCoordinator(params: {
 
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+const ALLOWED_SETTINGS_KEYS = new Set(['theme', 'autoBackup', 'backupFrequency', 'lastBackupAt']);
+const ALLOWED_THEMES = new Set(['light', 'dark', 'system']);
+const ALLOWED_FREQUENCIES = new Set(['daily', 'weekly', 'monthly']);
+const MAX_BACKUP_CUSTOMERS = 5_000;
+const MAX_BACKUP_TYPES = 1_000;
+const MAX_BACKUP_TX = 25_000;
+
 export function sanitizeRtdbKey(raw: string): string {
   return raw.replace(/[/.#$[\]]/g, '_').trim();
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isStrictRtdbKey(key: string): boolean {
+  if (!key || key.length > 128) return false;
+  return sanitizeRtdbKey(key) === key;
+}
+
+function safeParseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalizeValue(item)));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    for (const key of keys) {
+      const val = (value as Record<string, unknown>)[key];
+      if (val !== undefined) {
+        out[key] = canonicalizeValue(val);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+async function computeCommandFingerprint(command: LedgerCommand): Promise<string> {
+  const canonicalJson = JSON.stringify(canonicalizeValue(command));
+  const encoded = new TextEncoder().encode(canonicalJson);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function validateSettingsPatch(
+  rawSettings: unknown,
+): { valid: true; cleanUpdates: Record<string, unknown> } | { valid: false; reason: string } {
+  if (!isPlainObject(rawSettings)) {
+    return { valid: false, reason: 'Ayarlar yükü geçerli bir nesne olmalıdır.' };
+  }
+  const entries = Object.entries(rawSettings).filter(([, val]) => val !== undefined);
+  if (entries.length === 0) {
+    return { valid: false, reason: 'Güncellenecek en az bir ayar alanı belirtilmelidir.' };
+  }
+
+  const cleanUpdates: Record<string, unknown> = {};
+  for (const [key, val] of entries) {
+    if (!isStrictRtdbKey(key) || !ALLOWED_SETTINGS_KEYS.has(key)) {
+      return { valid: false, reason: `Desteklenmeyen veya geçersiz ayar anahtarı: ${key}` };
+    }
+    if (key === 'theme') {
+      if (typeof val !== 'string' || !ALLOWED_THEMES.has(val)) {
+        return { valid: false, reason: 'Tema değeri yalnızca light, dark veya system olabilir.' };
+      }
+      cleanUpdates.theme = val;
+    } else if (key === 'autoBackup') {
+      if (typeof val !== 'boolean') {
+        return { valid: false, reason: 'Otomatik yedekleme ayarı boolean (true/false) olmalıdır.' };
+      }
+      cleanUpdates.autoBackup = val;
+    } else if (key === 'backupFrequency') {
+      if (typeof val !== 'string' || !ALLOWED_FREQUENCIES.has(val)) {
+        return {
+          valid: false,
+          reason: 'Yedekleme sıklığı yalnızca daily, weekly veya monthly olabilir.',
+        };
+      }
+      cleanUpdates.backupFrequency = val;
+    } else if (key === 'lastBackupAt') {
+      if (typeof val !== 'string' || val.trim().length > 64 || Number.isNaN(Date.parse(val))) {
+        return { valid: false, reason: 'Son yedekleme tarihi geçerli bir ISO tarih metni olmalıdır.' };
+      }
+      cleanUpdates.lastBackupAt = new Date(val).toISOString();
+    }
+  }
+  return { valid: true, cleanUpdates };
+}
+
+function validateBackupImportPayload(
+  rawPayload: unknown,
+):
+  | {
+      valid: true;
+      customers: Record<string, Customer>;
+      emanetTypes: Record<string, EmanetType>;
+      emanets: Record<string, EmanetRecord>;
+      debts: Record<string, DebtRecord>;
+      settingsUpdates: Record<string, unknown>;
+    }
+  | { valid: false; reason: string } {
+  if (!isPlainObject(rawPayload)) {
+    return { valid: false, reason: 'Yedek verisi geçerli bir JSON nesnesi olmalıdır.' };
+  }
+
+  if (rawPayload.version !== undefined) {
+    if (typeof rawPayload.version !== 'string' || !rawPayload.version.trim() || rawPayload.version.length > 20) {
+      return { valid: false, reason: 'Yedek sürüm (version) alanı geçersiz.' };
+    }
+    const major = rawPayload.version.trim().split('.')[0];
+    if (major !== '1' && major !== '2') {
+      return { valid: false, reason: `Desteklenmeyen yedek sürümü: ${rawPayload.version}` };
+    }
+  }
+
+  if (
+    rawPayload.exportedAt !== undefined &&
+    (typeof rawPayload.exportedAt !== 'string' || Number.isNaN(Date.parse(rawPayload.exportedAt)))
+  ) {
+    return { valid: false, reason: 'Yedek dışa aktarma tarihi (exportedAt) geçersiz.' };
+  }
+
+  if (!isPlainObject(rawPayload.customers)) {
+    return { valid: false, reason: 'Yedek içinde müşteriler (customers) nesnesi zorunludur.' };
+  }
+  if (!isPlainObject(rawPayload.emanetTypes)) {
+    return { valid: false, reason: 'Yedek içinde emanet türleri (emanetTypes) nesnesi zorunludur.' };
+  }
+  if (rawPayload.emanets !== undefined && !isPlainObject(rawPayload.emanets)) {
+    return { valid: false, reason: 'Yedek içinde emanetler (emanets) alanı geçersiz.' };
+  }
+  if (rawPayload.debts !== undefined && !isPlainObject(rawPayload.debts)) {
+    return { valid: false, reason: 'Yedek içinde borçlar (debts) alanı geçersiz.' };
+  }
+
+  const rawCustomers = Object.entries(rawPayload.customers);
+  const rawTypes = Object.entries(rawPayload.emanetTypes);
+  const rawEmanets = Object.entries(isPlainObject(rawPayload.emanets) ? rawPayload.emanets : {});
+  const rawDebts = Object.entries(isPlainObject(rawPayload.debts) ? rawPayload.debts : {});
+
+  if (rawCustomers.length > MAX_BACKUP_CUSTOMERS) {
+    return { valid: false, reason: `Müşteri sayısı limiti aşıldı (en fazla ${MAX_BACKUP_CUSTOMERS}).` };
+  }
+  if (rawTypes.length > MAX_BACKUP_TYPES) {
+    return { valid: false, reason: `Emanet türü sayısı limiti aşıldı (en fazla ${MAX_BACKUP_TYPES}).` };
+  }
+  if (rawEmanets.length > MAX_BACKUP_TX || rawDebts.length > MAX_BACKUP_TX) {
+    return { valid: false, reason: `İşlem kaydı sayısı limiti aşıldı (en fazla ${MAX_BACKUP_TX}).` };
+  }
+
+  const customers: Record<string, Customer> = {};
+  const seenCustomerNames = new Set<string>();
+  let fallbackSira = 1;
+  for (const [key, raw] of rawCustomers) {
+    if (!isStrictRtdbKey(key) || !isPlainObject(raw)) {
+      return { valid: false, reason: `Geçersiz müşteri anahtarı veya kaydı: ${key}` };
+    }
+    if (typeof raw.id === 'string' && raw.id.trim() && raw.id.trim() !== key) {
+      return { valid: false, reason: `Müşteri anahtar/ID uyuşmazlığı: ${key}` };
+    }
+    const clean = sanitizeCustomerRecord(key, raw, fallbackSira);
+    if (!clean.ad || !clean.soyad) {
+      return { valid: false, reason: `Müşteri ad/soyad alanı eksik (${key}).` };
+    }
+    const foldedCustomer = foldTurkish(`${clean.ad} ${clean.soyad}`);
+    if (seenCustomerNames.has(foldedCustomer)) {
+      return {
+        valid: false,
+        reason: `Yedekte mükerrer müşteri adı bulunuyor: ${clean.ad} ${clean.soyad}`,
+      };
+    }
+    seenCustomerNames.add(foldedCustomer);
+    clean.id = key;
+    customers[key] = clean;
+    fallbackSira = Math.max(fallbackSira + 1, clean.sira + 1);
+  }
+
+  const emanetTypes: Record<string, EmanetType> = {};
+  const seenTypeNames = new Set<string>();
+  for (const [key, raw] of rawTypes) {
+    if (!isStrictRtdbKey(key) || !isPlainObject(raw)) {
+      return { valid: false, reason: `Geçersiz emanet türü anahtarı veya kaydı: ${key}` };
+    }
+    if (typeof raw.id === 'string' && raw.id.trim() && raw.id.trim() !== key) {
+      return { valid: false, reason: `Emanet türü anahtar/ID uyuşmazlığı: ${key}` };
+    }
+    if (typeof raw.isim !== 'string' || !raw.isim.trim()) {
+      return { valid: false, reason: `Emanet türü ismi eksik (${key}).` };
+    }
+    const clean = sanitizeEmanetTypeRecord(key, raw);
+    const foldedType = foldTurkish(clean.isim);
+    if (seenTypeNames.has(foldedType)) {
+      return { valid: false, reason: `Yedekte mükerrer emanet türü adı bulunuyor: ${clean.isim}` };
+    }
+    seenTypeNames.add(foldedType);
+    clean.id = key;
+    emanetTypes[key] = clean;
+  }
+
+  const emanets: Record<string, EmanetRecord> = {};
+  for (const [key, raw] of rawEmanets) {
+    if (!isStrictRtdbKey(key) || !isPlainObject(raw)) {
+      return { valid: false, reason: `Geçersiz emanet anahtarı veya kaydı: ${key}` };
+    }
+    if (typeof raw.id === 'string' && raw.id.trim() && raw.id.trim() !== key) {
+      return { valid: false, reason: `Emanet anahtar/ID uyuşmazlığı: ${key}` };
+    }
+    if (raw.islemTipi !== 'emanet-birak' && raw.islemTipi !== 'emanet-al') {
+      return { valid: false, reason: `Geçersiz emanet işlem tipi (${key}).` };
+    }
+    const clean = sanitizeEmanetRecord(key, raw);
+    if (!clean) {
+      return { valid: false, reason: `Geçersiz veya eksik emanet miktar/referans verisi (${key}).` };
+    }
+    if (!customers[clean.musteriId] || !emanetTypes[clean.turId]) {
+      return {
+        valid: false,
+        reason: `Bütünlük hatası: emanet kaydı (${key}) yedek içinde olmayan müşteri (${clean.musteriId}) veya tür (${clean.turId}) referansı içeriyor.`,
+      };
+    }
+    clean.id = key;
+    emanets[key] = clean;
+  }
+
+  const debts: Record<string, DebtRecord> = {};
+  for (const [key, raw] of rawDebts) {
+    if (!isStrictRtdbKey(key) || !isPlainObject(raw)) {
+      return { valid: false, reason: `Geçersiz borç anahtarı veya kaydı: ${key}` };
+    }
+    if (typeof raw.id === 'string' && raw.id.trim() && raw.id.trim() !== key) {
+      return { valid: false, reason: `Borç anahtar/ID uyuşmazlığı: ${key}` };
+    }
+    if (raw.islemTipi !== 'borc-ver' && raw.islemTipi !== 'borc-ode') {
+      return { valid: false, reason: `Geçersiz borç işlem tipi (${key}).` };
+    }
+    const clean = sanitizeDebtRecord(key, raw);
+    if (!clean) {
+      return { valid: false, reason: `Geçersiz veya eksik borç miktar/referans verisi (${key}).` };
+    }
+    if (!customers[clean.musteriId] || !emanetTypes[clean.turId]) {
+      return {
+        valid: false,
+        reason: `Bütünlük hatası: borç kaydı (${key}) yedek içinde olmayan müşteri (${clean.musteriId}) veya tür (${clean.turId}) referansı içeriyor.`,
+      };
+    }
+    clean.id = key;
+    debts[key] = clean;
+  }
+
+  let settingsUpdates: Record<string, unknown> = {};
+  if (rawPayload.settings !== undefined) {
+    const settingsValidation = validateSettingsPatch(rawPayload.settings);
+    if (!settingsValidation.valid) {
+      return settingsValidation;
+    }
+    settingsUpdates = settingsValidation.cleanUpdates;
+  }
+
+  return {
+    valid: true,
+    customers,
+    emanetTypes,
+    emanets,
+    debts,
+    settingsUpdates,
+  };
 }
 
 type WritePlan =
@@ -932,6 +1330,7 @@ type WritePlan =
       writeMode: 'put';
       targetCollection: TargetCollection;
       deterministicRecordId: string;
+      resultRecordId?: string;
       musteriId: string;
       recordPayload: unknown;
       successMessage: string;
@@ -942,6 +1341,7 @@ type WritePlan =
       writeMode: 'patch';
       targetCollection: TargetCollection;
       deterministicRecordId: string;
+      resultRecordId?: string;
       musteriId: string;
       mutationSentinelKey: string;
       patchUpdates: Record<string, unknown>;
@@ -992,11 +1392,16 @@ function buildLedgerWritePlan(params: {
         };
         return {
           valid: true,
-          writeMode: 'put',
+          writeMode: 'patch',
           targetCollection: 'customers',
-          deterministicRecordId: id,
+          deterministicRecordId: sentinelKey,
+          resultRecordId: id,
           musteriId: id,
-          recordPayload: clean,
+          mutationSentinelKey: sentinelKey,
+          patchUpdates: {
+            [`customers/${id}`]: clean,
+            [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+          },
           successMessage: 'Müşteri bilgileri güncellendi.',
           responseData: clean,
         };
@@ -1026,6 +1431,7 @@ function buildLedgerWritePlan(params: {
         writeMode: 'put',
         targetCollection: 'customers',
         deterministicRecordId: id,
+        resultRecordId: id,
         musteriId: id,
         recordPayload: clean,
         successMessage: 'Müşteri kaydedildi.',
@@ -1094,7 +1500,8 @@ function buildLedgerWritePlan(params: {
         valid: true,
         writeMode: 'patch',
         targetCollection: 'customers',
-        deterministicRecordId: customer.id,
+        deterministicRecordId: sentinelKey,
+        resultRecordId: customer.id,
         musteriId: customer.id,
         mutationSentinelKey: sentinelKey,
         patchUpdates: updates,
@@ -1150,14 +1557,32 @@ function buildLedgerWritePlan(params: {
         createdAt: existing?.createdAt || toIsoStringSafe(command.record.createdAt, nowIso),
         updatedAt: nowIso,
       };
+      if (command.mode === 'update') {
+        return {
+          valid: true,
+          writeMode: 'patch',
+          targetCollection: 'emanets',
+          deterministicRecordId: sentinelKey,
+          resultRecordId: recordId,
+          musteriId: customer.id,
+          mutationSentinelKey: sentinelKey,
+          patchUpdates: {
+            [`emanets/${recordId}`]: clean,
+            [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+          },
+          successMessage: 'Emanet kaydı güncellendi.',
+          responseData: clean,
+        };
+      }
       return {
         valid: true,
         writeMode: 'put',
         targetCollection: 'emanets',
         deterministicRecordId: recordId,
+        resultRecordId: recordId,
         musteriId: customer.id,
         recordPayload: clean,
-        successMessage: command.mode === 'update' ? 'Emanet kaydı güncellendi.' : 'Emanet kaydı oluşturuldu.',
+        successMessage: 'Emanet kaydı oluşturuldu.',
         responseData: clean,
       };
     }
@@ -1173,7 +1598,8 @@ function buildLedgerWritePlan(params: {
         valid: true,
         writeMode: 'patch',
         targetCollection: 'emanets',
-        deterministicRecordId: target.id,
+        deterministicRecordId: sentinelKey,
+        resultRecordId: target.id,
         musteriId: target.musteriId,
         mutationSentinelKey: sentinelKey,
         patchUpdates: {
@@ -1240,14 +1666,32 @@ function buildLedgerWritePlan(params: {
         createdAt: existing?.createdAt || toIsoStringSafe(command.record.createdAt, nowIso),
         updatedAt: nowIso,
       };
+      if (command.mode === 'update') {
+        return {
+          valid: true,
+          writeMode: 'patch',
+          targetCollection: 'debts',
+          deterministicRecordId: sentinelKey,
+          resultRecordId: recordId,
+          musteriId: customer.id,
+          mutationSentinelKey: sentinelKey,
+          patchUpdates: {
+            [`debts/${recordId}`]: clean,
+            [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+          },
+          successMessage: 'Borç kaydı güncellendi.',
+          responseData: clean,
+        };
+      }
       return {
         valid: true,
         writeMode: 'put',
         targetCollection: 'debts',
         deterministicRecordId: recordId,
+        resultRecordId: recordId,
         musteriId: customer.id,
         recordPayload: clean,
-        successMessage: command.mode === 'update' ? 'Borç kaydı güncellendi.' : 'Borç kaydı oluşturuldu.',
+        successMessage: 'Borç kaydı oluşturuldu.',
         responseData: clean,
       };
     }
@@ -1263,7 +1707,8 @@ function buildLedgerWritePlan(params: {
         valid: true,
         writeMode: 'patch',
         targetCollection: 'debts',
-        deterministicRecordId: target.id,
+        deterministicRecordId: sentinelKey,
+        resultRecordId: target.id,
         musteriId: target.musteriId,
         mutationSentinelKey: sentinelKey,
         patchUpdates: {
@@ -1294,6 +1739,12 @@ function buildLedgerWritePlan(params: {
       if (command.mode === 'update' && !existing) {
         return { valid: false, reason: 'Güncellenecek emanet türü bulunamadı.' };
       }
+      if (isDuplicateTypeName(snapshot.emanetTypes, isim, existing?.id)) {
+        return {
+          valid: false,
+          reason: `"${isim}" adında bir emanet türü zaten mevcut.`,
+        };
+      }
       const recordId = sanitizeRtdbKey(
         existing?.id || command.emanetType.id || `type_${command.clientMutationId}`,
       );
@@ -1307,14 +1758,32 @@ function buildLedgerWritePlan(params: {
         createdAt: existing?.createdAt || toIsoStringSafe(command.emanetType.createdAt, nowIso),
         updatedAt: nowIso,
       };
+      if (command.mode === 'update') {
+        return {
+          valid: true,
+          writeMode: 'patch',
+          targetCollection: 'emanetTypes',
+          deterministicRecordId: sentinelKey,
+          resultRecordId: recordId,
+          musteriId: '__types__',
+          mutationSentinelKey: sentinelKey,
+          patchUpdates: {
+            [`emanetTypes/${recordId}`]: clean,
+            [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+          },
+          successMessage: 'Emanet türü güncellendi.',
+          responseData: clean,
+        };
+      }
       return {
         valid: true,
         writeMode: 'put',
         targetCollection: 'emanetTypes',
         deterministicRecordId: recordId,
+        resultRecordId: recordId,
         musteriId: '__types__',
         recordPayload: clean,
-        successMessage: command.mode === 'update' ? 'Emanet türü güncellendi.' : 'Emanet türü oluşturuldu.',
+        successMessage: 'Emanet türü oluşturuldu.',
         responseData: clean,
       };
     }
@@ -1330,7 +1799,8 @@ function buildLedgerWritePlan(params: {
         valid: true,
         writeMode: 'patch',
         targetCollection: 'emanetTypes',
-        deterministicRecordId: target.id,
+        deterministicRecordId: sentinelKey,
+        resultRecordId: target.id,
         musteriId: '__types__',
         mutationSentinelKey: sentinelKey,
         patchUpdates: {
@@ -1437,7 +1907,8 @@ function buildLedgerWritePlan(params: {
         valid: true,
         writeMode: 'patch',
         targetCollection: 'trash',
-        deterministicRecordId: item.id,
+        deterministicRecordId: sentinelKey,
+        resultRecordId: item.originalId,
         musteriId: String(item.data?.musteriId || item.originalId || '__trash__'),
         mutationSentinelKey: sentinelKey,
         patchUpdates: updates,
@@ -1455,6 +1926,9 @@ function buildLedgerWritePlan(params: {
         [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
       };
       for (const id of ids) {
+        if (!isStrictRtdbKey(id)) {
+          return { valid: false, reason: `Geçersiz çöp kutusu kimliği: ${id}` };
+        }
         updates[`trash/${id}`] = null;
       }
       return {
@@ -1489,13 +1963,15 @@ function buildLedgerWritePlan(params: {
     }
 
     case 'settings_save': {
+      const validation = validateSettingsPatch(command.settings);
+      if (!validation.valid) {
+        return { valid: false, reason: validation.reason };
+      }
       const updates: Record<string, unknown> = {
         [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
       };
-      for (const [key, val] of Object.entries(command.settings || {})) {
-        if (val !== undefined) {
-          updates[`settings/${key}`] = val;
-        }
+      for (const [key, val] of Object.entries(validation.cleanUpdates)) {
+        updates[`settings/${key}`] = val;
       }
       return {
         valid: true,
@@ -1506,11 +1982,16 @@ function buildLedgerWritePlan(params: {
         mutationSentinelKey: sentinelKey,
         patchUpdates: updates,
         successMessage: 'Ayarlar güncellendi.',
+        responseData: validation.cleanUpdates,
       };
     }
 
     case 'backup_import': {
-      const { payload } = command;
+      const validation = validateBackupImportPayload(command.payload);
+      if (!validation.valid) {
+        return { valid: false, reason: validation.reason };
+      }
+
       const updates: Record<string, unknown> = {
         [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
       };
@@ -1520,22 +2001,20 @@ function buildLedgerWritePlan(params: {
       for (const oldD of snapshot.debts) updates[`debts/${oldD.id}`] = null;
       for (const oldT of snapshot.emanetTypes) updates[`emanetTypes/${oldT.id}`] = null;
 
-      for (const [id, c] of Object.entries(payload.customers || {})) {
+      for (const [id, c] of Object.entries(validation.customers)) {
         updates[`customers/${id}`] = c;
       }
-      for (const [id, e] of Object.entries(payload.emanets || {})) {
+      for (const [id, e] of Object.entries(validation.emanets)) {
         updates[`emanets/${id}`] = e;
       }
-      for (const [id, d] of Object.entries(payload.debts || {})) {
+      for (const [id, d] of Object.entries(validation.debts)) {
         updates[`debts/${id}`] = d;
       }
-      for (const [id, t] of Object.entries(payload.emanetTypes || {})) {
+      for (const [id, t] of Object.entries(validation.emanetTypes)) {
         updates[`emanetTypes/${id}`] = t;
       }
-      if (payload.settings && typeof payload.settings === 'object') {
-        for (const [key, val] of Object.entries(payload.settings)) {
-          if (val !== undefined) updates[`settings/${key}`] = val;
-        }
+      for (const [key, val] of Object.entries(validation.settingsUpdates)) {
+        updates[`settings/${key}`] = val;
       }
 
       return {
@@ -1547,6 +2026,12 @@ function buildLedgerWritePlan(params: {
         mutationSentinelKey: sentinelKey,
         patchUpdates: updates,
         successMessage: 'Yedek başarıyla geri yüklendi.',
+        responseData: {
+          customerCount: Object.keys(validation.customers).length,
+          emanetCount: Object.keys(validation.emanets).length,
+          debtCount: Object.keys(validation.debts).length,
+          typeCount: Object.keys(validation.emanetTypes).length,
+        },
       };
     }
   }

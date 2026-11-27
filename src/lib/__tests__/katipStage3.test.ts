@@ -8,10 +8,16 @@ import { AuthVerificationError, resolveVerifiedUid } from '../../../worker/src/f
 import { evaluateKatipIntent } from '../../../worker/src/katipCore';
 import type { KatipApiResponse, LedgerCommand } from '../../../worker/src/ledgerContract';
 import type {
+  Customer,
+  DebtRecord,
+  EmanetRecord,
+  EmanetType,
+  LedgerSnapshot,
   ParsedKatipIntent,
   RtdbAdapter,
   SqlCursorLike,
   SqlStorageLike,
+  TrashRecord,
 } from '../../../worker/src/types';
 import { SqliteWalStore } from '../../../worker/src/walStore';
 import { calculateMusteriBakiye } from '../calculations';
@@ -35,6 +41,12 @@ import {
   type BrowserSpeechRecognitionInstance,
   type BrowserSpeechRecognitionResultEvent,
 } from '../katipSpeech';
+import {
+  acquirePendingMutation,
+  clearPendingMutation,
+  shouldRetainPendingMutationOnError,
+  type PendingStorageLike,
+} from '../pendingMutations';
 
 function createNodeSqliteAdapter(db: DatabaseSync): SqlStorageLike {
   return {
@@ -112,13 +124,13 @@ class Stage3InProcessRtdb implements RtdbAdapter {
     katipMutations: {} as Record<string, Record<string, unknown>>,
   };
 
-  async fetchSnapshot() {
+  async fetchSnapshot(): Promise<LedgerSnapshot> {
     return {
-      customers: Object.values(this.state.customers) as never[],
-      emanets: Object.values(this.state.emanets) as never[],
-      debts: Object.values(this.state.debts) as never[],
-      emanetTypes: Object.values(this.state.emanetTypes) as never[],
-      trash: Object.values(this.state.trash) as never[],
+      customers: Object.values(this.state.customers) as unknown as Customer[],
+      emanets: Object.values(this.state.emanets) as unknown as EmanetRecord[],
+      debts: Object.values(this.state.debts) as unknown as DebtRecord[],
+      emanetTypes: Object.values(this.state.emanetTypes) as unknown as EmanetType[],
+      trash: Object.values(this.state.trash) as unknown as TrashRecord[],
     };
   }
 
@@ -136,6 +148,12 @@ class Stage3InProcessRtdb implements RtdbAdapter {
   }
 
   async patchUserPaths(_uid: string, updates: Record<string, unknown>) {
+    for (const pathKey of Object.keys(updates)) {
+      const [colName, recId] = pathKey.split('/');
+      if (colName !== 'katipRevoked' && colName !== 'katipLogs' && recId && this.state.katipRevoked[recId]) {
+        throw new Error(`403 Permission denied (${recId} revoked)`);
+      }
+    }
     for (const [pathKey, val] of Object.entries(updates)) {
       const [colName, recId] = pathKey.split('/');
       const col = (this.state as Record<string, Record<string, unknown>>)[colName];
@@ -176,6 +194,51 @@ function createStage3WorkerHarness(dbPath: string, expectedToken = 'valid-fireba
 
   const parseDeterministicTurkishTestIntent = (message: string): ParsedKatipIntent => {
     const lower = message.toLocaleLowerCase('tr-TR');
+    if (lower.includes('müşteri ara') || lower.includes('müşterileri listele')) {
+      const q = lower.includes('ahmet') ? 'Ahmet' : '';
+      return { intent: 'query_customer_search', customerQuery: q };
+    }
+    if (lower.includes('müşteri bilgileri') || lower.includes('telefon numarası ne')) {
+      return { intent: 'query_customer_details', customerQuery: 'Ahmet Yılmaz' };
+    }
+    if (lower.includes('yeni müşteri ekle') && lower.includes('ziya bozkurt')) {
+      return {
+        intent: 'mutate_customer_add',
+        newCustomer: { ad: 'Ziya Bozkurt', telefon: '05553334455', not: 'VIP' },
+      };
+    }
+    if (lower.includes('telefonunu güncelle')) {
+      return {
+        intent: 'mutate_customer_update',
+        customerQuery: 'Ahmet Yılmaz',
+        updatedCustomer: { telefon: '05558887766', not: 'Güncel not' },
+      };
+    }
+    if (lower.includes('altın türlerini listele') || lower.includes('tür listesi')) {
+      return { intent: 'query_type_info' };
+    }
+    if (lower.includes('has altın türü hakkında')) {
+      return { intent: 'query_type_info', typeQuery: 'Has Altın' };
+    }
+    if (lower.includes('türünü düzenle') || lower.includes('tür güncelle')) {
+      return {
+        intent: 'mutate_type_update',
+        typeQuery: 'Has Altın',
+        updatedType: { isim: '24 Ayar Has Altın', aciklama: 'Standart 995' },
+      };
+    }
+    if (lower.includes('emanet raporu')) {
+      return { intent: 'query_emanet_report', dateFilter: { preset: 'all' } };
+    }
+    if (lower.includes('borç raporu')) {
+      return { intent: 'query_debt_report', dateFilter: { preset: 'all' } };
+    }
+    if (lower.includes('genel bakiye raporu')) {
+      return { intent: 'query_general_balance_report' };
+    }
+    if (lower.includes('müşteri raporu')) {
+      return { intent: 'query_customer_report', customerQuery: 'Ahmet Yılmaz' };
+    }
     if (lower.includes('toplam borcunu') || lower.includes('bakiyesi')) {
       return { intent: 'query_customer_balance', customerQuery: 'Ahmet' };
     }
@@ -318,6 +381,12 @@ function createStage3WorkerHarness(dbPath: string, expectedToken = 'valid-fireba
         kind: outcome.ok ? 'completed' : 'validation_error',
         message: outcome.message,
         actionId,
+        details: {
+          status: outcome.status,
+          recordId: outcome.recordId,
+          idempotentReplay: outcome.idempotentReplay,
+          epoch: outcome.epoch,
+        },
       };
       return new Response(JSON.stringify(response), {
         status: outcome.ok ? 200 : 409,
@@ -713,11 +782,14 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
         confirmKatipAction(msgRes.actionId!, harness.clientOptions),
       ]);
 
-      // Exactly ONE must succeed; the second MUST fail against remaining 5g balance!
-      expect(manualOutcome.status).toBe('fulfilled');
-      expect(katipOutcome.status).toBe('fulfilled');
-      if (katipOutcome.status === 'fulfilled') {
-        expect(katipOutcome.value.ok).toBe(false);
+      // Strictly ONE of manual or KÂTİP may succeed; the second MUST fail against remaining 5g balance!
+      const manualSucceeded = manualOutcome.status === 'fulfilled' && manualOutcome.value.ok;
+      const katipSucceeded = katipOutcome.status === 'fulfilled' && katipOutcome.value.ok;
+      expect([manualSucceeded, katipSucceeded].filter(Boolean)).toHaveLength(1);
+      if (manualOutcome.status === 'rejected') {
+        expect(String(manualOutcome.reason)).toMatch(/fazla olamaz/i);
+      }
+      if (katipOutcome.status === 'fulfilled' && !katipOutcome.value.ok) {
         expect(katipOutcome.value.message).toMatch(/fazla olamaz/i);
       }
 
@@ -728,22 +800,28 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
       );
       expect(bakiye.emanet.t_has).toBe(5);
 
-      // Duplicate clientMutationId replay produces idempotentReplay without modifying balance
-      const replay = await executeLedgerCommand(
-        {
-          kind: 'emanet_save',
-          clientMutationId: 'conc_manual_10g',
-          mode: 'create',
-          record: {
-            musteriId: 'c_ahmet',
-            turId: 't_has',
-            islemTipi: 'emanet-al',
-            miktar: 10,
+      // Duplicate replay of whichever mutation won produces idempotentReplay without modifying balance
+      if (manualSucceeded) {
+        const replay = await executeLedgerCommand(
+          {
+            kind: 'emanet_save',
+            clientMutationId: 'conc_manual_10g',
+            mode: 'create',
+            record: {
+              musteriId: 'c_ahmet',
+              turId: 't_has',
+              islemTipi: 'emanet-al',
+              miktar: 10,
+            },
           },
-        },
-        harness.clientOptions,
-      );
-      expect(replay.idempotentReplay).toBe(true);
+          harness.clientOptions,
+        );
+        expect(replay.idempotentReplay).toBe(true);
+      } else {
+        const replayConfirm = await confirmKatipAction(msgRes.actionId!, harness.clientOptions);
+        expect(replayConfirm.ok).toBe(true);
+        expect(replayConfirm.details?.idempotentReplay).toBe(true);
+      }
       expect(
         calculateMusteriBakiye(
           Object.values(harness.rtdb.state.emanets) as never[],
@@ -882,6 +960,212 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     }
   });
 
+  it('Yeni Aşama 3 müşteri/tür güncelleme, arama, detay, emanet/borç/genel bakiye raporları onay ve bütünlük kurallarına uyar', async () => {
+    const dbPath = path.join(os.tmpdir(), `katip_s3_ext_${Date.now()}_${Math.random()}.sqlite`);
+    cleanupPaths.push(dbPath);
+    const harness = createStage3WorkerHarness(dbPath);
+
+    try {
+      // 1. Müşteri arama ve detay sorgulama
+      const searchRes = await sendKatipMessage('Müşteri ara Ahmet', harness.clientOptions);
+      expect(searchRes.ok).toBe(true);
+      expect(searchRes.kind).toBe('query_result');
+      expect(searchRes.message).toContain('Ahmet Yılmaz');
+
+      const detailsRes = await sendKatipMessage(
+        'Ahmet Yılmaz müşteri bilgileri ve telefon numarası ne',
+        harness.clientOptions,
+      );
+      expect(detailsRes.ok).toBe(true);
+      expect(detailsRes.message).toContain('05551112233');
+
+      // 2. Tek string ad-soyad ile yeni müşteri ekleme ("Ziya Bozkurt") + onay şartı
+      const addPreview = await sendKatipMessage(
+        'Yeni müşteri ekle Ziya Bozkurt telefon 05553334455',
+        harness.clientOptions,
+      );
+      expect(addPreview.kind).toBe('needs_confirmation');
+      expect(addPreview.summary).toContain('Ziya Bozkurt');
+      const ziyaCountBefore = Object.keys(harness.rtdb.state.customers).length;
+      expect(ziyaCountBefore).toBe(1);
+
+      const addConfirm = await confirmKatipAction(addPreview.actionId!, harness.clientOptions);
+      expect(addConfirm.ok).toBe(true);
+      const ziya = Object.values(harness.rtdb.state.customers).find(
+        (c) => c.ad === 'Ziya' && c.soyad === 'Bozkurt',
+      );
+      expect(ziya).toBeDefined();
+      expect(ziya?.sira).toBe(2);
+
+      // 3. Müşteri bilgisi güncelleme (sira & createdAt korunur, mevcut kayıt ID'si katipRevoked'a düşmez)
+      const updPreview = await sendKatipMessage(
+        "Ahmet Yılmaz'ın telefonunu güncelle 05558887766",
+        harness.clientOptions,
+      );
+      expect(updPreview.kind).toBe('needs_confirmation');
+      expect(harness.rtdb.state.customers.c_ahmet.telefon).toBe('05551112233');
+
+      const updConfirm = await confirmKatipAction(updPreview.actionId!, harness.clientOptions);
+      expect(updConfirm.ok).toBe(true);
+      expect(harness.rtdb.state.customers.c_ahmet.telefon).toBe('05558887766');
+      expect(harness.rtdb.state.customers.c_ahmet.not).toBe('Güncel not');
+      expect(harness.rtdb.state.customers.c_ahmet.sira).toBe(1);
+      expect(harness.rtdb.state.customers.c_ahmet.createdAt).toBe('2026-01-01T09:00:00.000Z');
+      expect(harness.rtdb.state.katipRevoked.c_ahmet).toBeUndefined();
+
+      // 4. Altın türü listeleme, detay bilgisi ve düzenleme
+      const typesRes = await sendKatipMessage('Altın türlerini listele', harness.clientOptions);
+      expect(typesRes.ok).toBe(true);
+      expect(typesRes.message).toContain('Has Altın');
+
+      const typeInfoRes = await sendKatipMessage(
+        'Has Altın türü hakkında bilgi ver',
+        harness.clientOptions,
+      );
+      expect(typeInfoRes.ok).toBe(true);
+      expect(typeInfoRes.message).toContain('Toplam Borç: 12,00 gram');
+
+      const typeUpdPreview = await sendKatipMessage(
+        'Has Altın türünü düzenle 24 Ayar Has Altın yap',
+        harness.clientOptions,
+      );
+      expect(typeUpdPreview.kind).toBe('needs_confirmation');
+      const typeUpdConfirm = await confirmKatipAction(
+        typeUpdPreview.actionId!,
+        harness.clientOptions,
+      );
+      expect(typeUpdConfirm.ok).toBe(true);
+      expect(harness.rtdb.state.emanetTypes.t_has.isim).toBe('24 Ayar Has Altın');
+      expect(harness.rtdb.state.emanetTypes.t_has.aciklama).toBe('Standart 995');
+
+      // 5. Emanet, Borç, Müşteri Bazlı ve Genel Bakiye Raporları
+      const addEmanet = await sendKatipMessage(
+        "Ahmet'e 25 gram has altın emanet ekle",
+        harness.clientOptions,
+      );
+      await confirmKatipAction(addEmanet.actionId!, harness.clientOptions);
+
+      const emanetReport = await sendKatipMessage('Emanet raporu ver', harness.clientOptions);
+      expect(emanetReport.ok).toBe(true);
+      expect(emanetReport.message).toContain('Giriş 25,00 gram');
+
+      const debtReport = await sendKatipMessage('Borç raporu ver', harness.clientOptions);
+      expect(debtReport.ok).toBe(true);
+      expect(debtReport.message).toContain('Verilen 12,00 gram');
+
+      const generalReport = await sendKatipMessage(
+        'Genel bakiye raporu göster',
+        harness.clientOptions,
+      );
+      expect(generalReport.ok).toBe(true);
+      expect(generalReport.message).toContain('Genel Bakiye Raporu');
+      expect(generalReport.message).toContain('Emanet 25,00 gram');
+
+      const custReport = await sendKatipMessage('Ahmet müşteri raporu ver', harness.clientOptions);
+      expect(custReport.ok).toBe(true);
+      expect(custReport.details?.statementPayload?.balancesByType.length).toBe(1);
+    } finally {
+      harness.close();
+    }
+  });
+
+  it('Eksik bilgi, belirsiz müşteri/tür ve geçersiz miktar durumlarında netleştirme veya doğrulama hatası döndürür', async () => {
+    const snap = await new Stage3InProcessRtdb().fetchSnapshot();
+    snap.customers.push({
+      id: 'c_ahmet2',
+      ad: 'Ahmet',
+      soyad: 'Demir',
+      telefon: '',
+      email: '',
+      adres: '',
+      not: '',
+      sira: 2,
+      createdAt: '2026-01-01T10:00:00.000Z',
+      updatedAt: '2026-01-01T10:00:00.000Z',
+    });
+
+    const missingCustomer = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', amount: 10, typeQuery: 'Has Altın' },
+      snapshot: snap,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'a1',
+    });
+    expect(missingCustomer.kind).toBe('clarification_needed');
+
+    const ambiguousCustomer = evaluateKatipIntent({
+      intent: { intent: 'query_customer_balance', customerQuery: 'Ahmet' },
+      snapshot: snap,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'a2',
+    });
+    expect(ambiguousCustomer.kind).toBe('clarification_needed');
+    expect(ambiguousCustomer.message).toContain('Ahmet Yılmaz');
+    expect(ambiguousCustomer.message).toContain('Ahmet Demir');
+
+    const missingAmount = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet Yılmaz', typeQuery: 'Has Altın' },
+      snapshot: snap,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'a3',
+    });
+    expect(missingAmount.kind).toBe('clarification_needed');
+    expect(missingAmount.message).toMatch(/miktar/i);
+
+    const invalidZeroAmount = evaluateKatipIntent({
+      intent: {
+        intent: 'mutate_debt',
+        customerQuery: 'Ahmet Yılmaz',
+        typeQuery: 'Has Altın',
+        amount: 0,
+      },
+      snapshot: snap,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'a4',
+    });
+    expect(invalidZeroAmount.kind).toBe('validation_error');
+
+    const missingType = evaluateKatipIntent({
+      intent: { intent: 'mutate_debt', customerQuery: 'Ahmet Yılmaz', amount: 5 },
+      snapshot: snap,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'a5',
+    });
+    expect(missingType.kind).toBe('clarification_needed');
+    expect(missingType.message).toContain('Has Altın');
+  });
+
+  it('VITE_KATIP_WORKER_URL eksik olduğunda tüm yazmalar fail-closed reddedilir ve DataContext doğrudan Firebase yazma fallback içermez', async () => {
+    await expect(
+      executeLedgerCommand(
+        { kind: 'trash_empty', clientMutationId: 'm_fail_closed' },
+        { baseUrl: '', getIdToken: async () => 'tok' },
+      ),
+    ).rejects.toMatchObject({ name: 'KatipClientError', statusCode: 503 });
+
+    await expect(
+      sendKatipMessage('Bugünkü işlemler', { baseUrl: '', getIdToken: async () => 'tok' }),
+    ).rejects.toMatchObject({ name: 'KatipClientError', statusCode: 503 });
+
+    await expect(
+      confirmKatipAction('act_1', { baseUrl: '', getIdToken: async () => 'tok' }),
+    ).rejects.toMatchObject({ name: 'KatipClientError', statusCode: 503 });
+
+    await expect(
+      cancelKatipAction('act_1', { baseUrl: '', getIdToken: async () => 'tok' }),
+    ).rejects.toMatchObject({ name: 'KatipClientError', statusCode: 503 });
+
+    const dataContextPath = path.resolve(process.cwd(), 'src/contexts/DataContext.tsx');
+    const dataContextSource = fs.readFileSync(dataContextPath, 'utf8');
+    expect(dataContextSource).not.toMatch(/from\s+['"]\.\.\/lib\/database['"]/);
+    expect(dataContextSource).toMatch(/executeLedgerCommand/);
+    expect(dataContextSource).toMatch(/isWorkerCoordinatorEnabled/);
+  });
+
   it('Tarayıcı ses API desteği olmadığında katipSpeech güvenli Türkçe fallback davranışı sunar', () => {
     expect(isSpeechRecognitionSupported({})).toBe(false);
     expect(isSpeechSynthesisSupported({})).toBe(false);
@@ -898,6 +1182,124 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     expect(speakTurkishText('Merhaba', undefined, {})).toBe(false);
     expect(mapSpeechErrorToTurkish('not-allowed')).toMatch(/Mikrofon erişim izni/i);
     expect(mapSpeechErrorToTurkish('no-speech')).toMatch(/Ses algılanamadı/i);
+    expect(mapSpeechErrorToTurkish('language-not-supported')).toMatch(/Türkçe ses tanıma/i);
     expect(createClientMutationId('test')).toMatch(/^test_/);
+  });
+
+  it('Android Chrome Web Speech API yinelenen onresult/onend ve stop sonrası interim yakalama durumlarını tekilleştirir', () => {
+    const finals: string[] = [];
+    const errors: string[] = [];
+    let endCount = 0;
+
+    class AndroidQuirkSpeechRecognition implements BrowserSpeechRecognitionInstance {
+      lang = '';
+      continuous = false;
+      interimResults = false;
+      onresult: ((e: BrowserSpeechRecognitionResultEvent) => void) | null = null;
+      onerror: ((e: BrowserSpeechRecognitionErrorEvent) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {
+        // Android Chrome interim followed by stop without isFinal
+        this.onresult?.({
+          resultIndex: 0,
+          results: [{ isFinal: false, 0: { transcript: 'Ahmet borç 5 gram ekle' } }],
+        });
+      }
+      stop() {
+        // Chrome fires aborted onerror then onend after manual stop
+        this.onerror?.({ error: 'aborted' });
+        this.onend?.();
+        // Duplicate onend must be ignored
+        this.onend?.();
+      }
+    }
+
+    const session = startTurkishVoiceRecognition(
+      {
+        onFinal: (t) => finals.push(t),
+        onError: (e) => errors.push(e),
+        onEnd: () => {
+          endCount += 1;
+        },
+      },
+      AndroidQuirkSpeechRecognition,
+    );
+
+    session.stop();
+    expect(finals).toEqual(['Ahmet borç 5 gram ekle']);
+    expect(errors).toEqual([]);
+    expect(endCount).toBe(1);
+  });
+
+  it('pendingMutations ağ hatası/yenileme sonrasında aynı clientMutationId değerini korur, form değişince yeniler', () => {
+    const backedMap = new Map<string, string>();
+    const fakeSessionStorage: PendingStorageLike = {
+      getItem: (k) => backedMap.get(k) ?? null,
+      setItem: (k, v) => {
+        backedMap.set(k, v);
+      },
+      removeItem: (k) => {
+        backedMap.delete(k);
+      },
+    };
+
+    // 1. Initial submission -> produces clientMutationId & frozenIso
+    const first = acquirePendingMutation({
+      uid: 'uid_persist_1',
+      scopeKey: 'emanet_save:create',
+      prefix: 'eman',
+      deterministicInput: { musteriId: 'c1', turId: 't1', islemTipi: 'emanet-birak', miktar: 10 },
+      storage: fakeSessionStorage,
+      nowMs: 1_750_000_000_000,
+    });
+    expect(first.reused).toBe(false);
+
+    // 2. Network timeout (503) -> pending entry retained across retry & simulated page reload
+    expect(shouldRetainPendingMutationOnError(new KatipClientError('Timeout', 503))).toBe(true);
+    expect(shouldRetainPendingMutationOnError(new KatipClientError('Unauthorized', 401))).toBe(true);
+    expect(shouldRetainPendingMutationOnError(new KatipClientError('Validation failed', 400))).toBe(false);
+    expect(shouldRetainPendingMutationOnError(new KatipClientError('Payload conflict', 409))).toBe(false);
+
+    const retrySameInput = acquirePendingMutation({
+      uid: 'uid_persist_1',
+      scopeKey: 'emanet_save:create',
+      prefix: 'eman',
+      deterministicInput: { miktar: 10, turId: 't1', musteriId: 'c1', islemTipi: 'emanet-birak' },
+      storage: fakeSessionStorage,
+      nowMs: 1_750_000_060_000,
+    });
+    expect(retrySameInput.reused).toBe(true);
+    expect(retrySameInput.clientMutationId).toBe(first.clientMutationId);
+    expect(retrySameInput.frozenIso).toBe(first.frozenIso);
+
+    // 3. User changes amount -> rotates to a fresh clientMutationId
+    const changedInput = acquirePendingMutation({
+      uid: 'uid_persist_1',
+      scopeKey: 'emanet_save:create',
+      prefix: 'eman',
+      deterministicInput: { musteriId: 'c1', turId: 't1', islemTipi: 'emanet-birak', miktar: 12 },
+      storage: fakeSessionStorage,
+      nowMs: 1_750_000_090_000,
+    });
+    expect(changedInput.reused).toBe(false);
+    expect(changedInput.clientMutationId).not.toBe(first.clientMutationId);
+
+    // 4. Completion clears stored entry -> next identical submission gets fresh ID
+    clearPendingMutation({
+      uid: 'uid_persist_1',
+      scopeKey: 'emanet_save:create',
+      clientMutationId: changedInput.clientMutationId,
+      storage: fakeSessionStorage,
+    });
+    const afterClear = acquirePendingMutation({
+      uid: 'uid_persist_1',
+      scopeKey: 'emanet_save:create',
+      prefix: 'eman',
+      deterministicInput: { musteriId: 'c1', turId: 't1', islemTipi: 'emanet-birak', miktar: 12 },
+      storage: fakeSessionStorage,
+      nowMs: 1_750_000_120_000,
+    });
+    expect(afterClear.reused).toBe(false);
+    expect(afterClear.clientMutationId).not.toBe(changedInput.clientMutationId);
   });
 });

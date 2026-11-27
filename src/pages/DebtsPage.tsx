@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Edit2, HandCoins, Plus, Search, Trash2 } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
@@ -20,6 +20,7 @@ export const DebtsPage: React.FC = () => {
   const [editingRecord, setEditingRecord] = useState<DebtRecord | null>(null);
   const [deletingRecord, setDeletingRecord] = useState<DebtRecord | null>(null);
   const [busyDelete, setBusyDelete] = useState(false);
+  const deleteLockRef = useRef(false);
 
   const customerMap = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
   const typeMap = useMemo(
@@ -44,7 +45,8 @@ export const DebtsPage: React.FC = () => {
   }, [debts, typeFilter, search, customerMap, typeMap]);
 
   const handleConfirmDelete = async () => {
-    if (!deletingRecord) return;
+    if (!deletingRecord || deleteLockRef.current) return;
+    deleteLockRef.current = true;
     setBusyDelete(true);
     try {
       await deleteDebt(deletingRecord);
@@ -53,6 +55,7 @@ export const DebtsPage: React.FC = () => {
     } catch (err) {
       toast.error('Silme hatası', err instanceof Error ? err.message : 'Kayıt silinemedi.');
     } finally {
+      deleteLockRef.current = false;
       setBusyDelete(false);
     }
   };

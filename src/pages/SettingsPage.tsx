@@ -41,8 +41,12 @@ export const SettingsPage: React.FC = () => {
   const [importing, setImporting] = useState(false);
   const [pendingPayload, setPendingPayload] = useState<ParsedBackupPayload | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  const importLockRef = useRef(false);
+  const settingsLockRef = useRef(false);
 
   const handleThemeChange = async (next: ThemePreference) => {
+    if (settingsLockRef.current) return;
+    settingsLockRef.current = true;
     setTheme(next);
     setSavingSettings(true);
     try {
@@ -54,6 +58,7 @@ export const SettingsPage: React.FC = () => {
         err instanceof Error ? err.message : 'Bulut ayarlarına yazılamadı.',
       );
     } finally {
+      settingsLockRef.current = false;
       setSavingSettings(false);
     }
   };
@@ -62,6 +67,8 @@ export const SettingsPage: React.FC = () => {
     autoBackup?: boolean;
     backupFrequency?: BackupFrequency;
   }) => {
+    if (settingsLockRef.current) return;
+    settingsLockRef.current = true;
     setSavingSettings(true);
     try {
       await updateSettings(patch);
@@ -69,6 +76,7 @@ export const SettingsPage: React.FC = () => {
     } catch (err) {
       toast.error('Ayar kaydedilemedi', err instanceof Error ? err.message : 'Hata oluştu.');
     } finally {
+      settingsLockRef.current = false;
       setSavingSettings(false);
     }
   };
@@ -136,7 +144,8 @@ export const SettingsPage: React.FC = () => {
   };
 
   const handleConfirmImport = async () => {
-    if (!pendingPayload) return;
+    if (!pendingPayload || importLockRef.current) return;
+    importLockRef.current = true;
     setImporting(true);
     try {
       await importBackup(pendingPayload);
@@ -151,6 +160,7 @@ export const SettingsPage: React.FC = () => {
       toast.error('İçe aktarma başarısız', msg);
       setPendingPayload(null);
     } finally {
+      importLockRef.current = false;
       setImporting(false);
     }
   };

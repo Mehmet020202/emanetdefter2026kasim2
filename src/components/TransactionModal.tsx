@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeftRight } from 'lucide-react';
 import { Modal } from './Modal';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -74,6 +74,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmReverseOpen, setConfirmReverseOpen] = useState(false);
+  const submitLockRef = useRef(false);
 
   const allKnownTypes = useMemo(() => {
     const map = new Map(archivedTypes.map((t) => [t.id, t]));
@@ -182,6 +183,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setErrorMsg(null);
 
     const parsedAmount = Number(miktar.replace(',', '.'));
@@ -198,6 +200,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       if (editingEmanet) {
@@ -241,11 +244,14 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'İşlem kaydedilemedi.');
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleConfirmReverseDirection = async () => {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     setErrorMsg(null);
     const parsedAmount = Number(miktar.replace(',', '.'));
@@ -277,6 +283,7 @@ export const TransactionModal: React.FC<TransactionModalProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'İşlem yönü değiştirilemedi.');
       setConfirmReverseOpen(false);
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

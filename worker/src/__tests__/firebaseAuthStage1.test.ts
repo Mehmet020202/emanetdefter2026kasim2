@@ -286,5 +286,151 @@ describe('Firebase Custom Token RS256, Identity Toolkit Exchange, UID Gate & RTD
       katipRevokedMap: {},
     });
     expect(crossUidAttempt.allowed).toBe(false);
+
+    // Settings, emanetTypes, and katipMutations require katipCoordinator and respect katipRevoked
+    expect(
+      evaluatePlannedRtdbWriteRule({
+        authToken: browserToken,
+        targetUid: 'uid_1',
+        collection: 'settings',
+        recordId: 'theme',
+        katipRevokedMap: {},
+      }).allowed,
+    ).toBe(false);
+
+    expect(
+      evaluatePlannedRtdbWriteRule({
+        authToken: coordinatorToken,
+        targetUid: 'uid_1',
+        collection: 'settings',
+        recordId: 'theme',
+        katipRevokedMap: {},
+      }).allowed,
+    ).toBe(true);
+
+    expect(
+      evaluatePlannedRtdbWriteRule({
+        authToken: coordinatorToken,
+        targetUid: 'uid_1',
+        collection: 'emanetTypes',
+        recordId: 't_1',
+        katipRevokedMap: { t_1: true },
+      }).allowed,
+    ).toBe(false);
+
+    expect(
+      evaluatePlannedRtdbWriteRule({
+        authToken: coordinatorToken,
+        targetUid: 'uid_1',
+        collection: 'katipMutations',
+        recordId: 'ledger_m1',
+        katipRevokedMap: { ledger_m1: true },
+      }).allowed,
+    ).toBe(false);
+
+    expect(
+      evaluatePlannedRtdbWriteRule({
+        authToken: coordinatorToken,
+        targetUid: 'uid_1',
+        collection: 'unknownCollection',
+        recordId: 'x1',
+        katipRevokedMap: {},
+      }).allowed,
+    ).toBe(false);
+  });
+
+  it('rejects expired, wrong-aud, wrong-iss, missing-sub, and unknown-kid Firebase ID tokens', async () => {
+    const { kp, publicJwk } = await generateTestRsaMaterial();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const expired = await signTestIdToken({
+      privateKey: kp.privateKey,
+      kid: 'test-key-1',
+      aud: 'emanetdefteri',
+      iss: 'https://securetoken.google.com/emanetdefteri',
+      sub: 'uid_1',
+      iat: nowSec - 7200,
+      exp: nowSec - 60,
+    });
+    await expect(
+      verifyWebFirebaseIdToken({
+        idToken: expired,
+        projectId: 'emanetdefteri',
+        jwks: { keys: [publicJwk] },
+        nowSeconds: nowSec,
+      }),
+    ).rejects.toThrow(AuthVerificationError);
+
+    const wrongAud = await signTestIdToken({
+      privateKey: kp.privateKey,
+      kid: 'test-key-1',
+      aud: 'other-project',
+      iss: 'https://securetoken.google.com/emanetdefteri',
+      sub: 'uid_1',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    await expect(
+      verifyWebFirebaseIdToken({
+        idToken: wrongAud,
+        projectId: 'emanetdefteri',
+        jwks: { keys: [publicJwk] },
+        nowSeconds: nowSec,
+      }),
+    ).rejects.toThrow(AuthVerificationError);
+
+    const wrongIss = await signTestIdToken({
+      privateKey: kp.privateKey,
+      kid: 'test-key-1',
+      aud: 'emanetdefteri',
+      iss: 'https://securetoken.google.com/other-project',
+      sub: 'uid_1',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    await expect(
+      verifyWebFirebaseIdToken({
+        idToken: wrongIss,
+        projectId: 'emanetdefteri',
+        jwks: { keys: [publicJwk] },
+        nowSeconds: nowSec,
+      }),
+    ).rejects.toThrow(AuthVerificationError);
+
+    const missingSub = await signTestIdToken({
+      privateKey: kp.privateKey,
+      kid: 'test-key-1',
+      aud: 'emanetdefteri',
+      iss: 'https://securetoken.google.com/emanetdefteri',
+      sub: '',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    await expect(
+      verifyWebFirebaseIdToken({
+        idToken: missingSub,
+        projectId: 'emanetdefteri',
+        jwks: { keys: [publicJwk] },
+        nowSeconds: nowSec,
+      }),
+    ).rejects.toThrow(AuthVerificationError);
+
+    const wrongKid = await signTestIdToken({
+      privateKey: kp.privateKey,
+      kid: 'rotated-unknown-kid',
+      aud: 'emanetdefteri',
+      iss: 'https://securetoken.google.com/emanetdefteri',
+      sub: 'uid_1',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    await expect(
+      verifyWebFirebaseIdToken({
+        idToken: wrongKid,
+        projectId: 'emanetdefteri',
+        jwks: { keys: [publicJwk] },
+        nowSeconds: nowSec,
+      }),
+    ).rejects.toThrow(AuthVerificationError);
   });
 });

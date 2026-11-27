@@ -152,13 +152,20 @@ class InProcessMockRtdbForSqliteTest implements RtdbAdapter {
   }
 
   async patchUserPaths(_uid: string, updates: Record<string, unknown>) {
+    for (const pathKey of Object.keys(updates)) {
+      const [colName, recId] = pathKey.split('/');
+      if (colName !== 'katipRevoked' && colName !== 'katipLogs' && recId && this.state.katipRevoked[recId]) {
+        throw new Error(`403 Permission denied (${recId} revoked by katipRevoked barrier)`);
+      }
+    }
+
     const applyUpdates = () => {
       for (const [pathKey, val] of Object.entries(updates)) {
         const [colName, recId] = pathKey.split('/');
         const col = (this.state as Record<string, Record<string, unknown>>)[colName];
         if (!col || !recId) continue;
         if (val === null) delete col[recId];
-        else col[recId] = val;
+        else col[recId] = val as Record<string, unknown>;
       }
     };
 
@@ -209,10 +216,11 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
 
         expect(delRes.ok).toBe(true);
         expect(delRes.status).toBe('completed');
-        // Record moved to trash once, sentinel created
+        // Record moved to trash once, sentinel revoked instead of permanent entity ID
         expect(mockRtdb.state.emanets.e_init).toBeUndefined();
         expect(Object.keys(mockRtdb.state.trash)).toHaveLength(1);
-        expect(mockRtdb.state.katipRevoked.e_init).toBe(true);
+        expect(mockRtdb.state.katipRevoked.ledger_mut_del_1).toBe(true);
+        expect(mockRtdb.state.katipRevoked.e_init).toBeUndefined();
         expect(wal.getCurrentFencingEpoch()).toBe(1);
       } finally {
         db.close();
@@ -241,6 +249,15 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
         expect(replay.idempotentReplay).toBe(true);
         expect(Object.keys(mockRtdb.state.trash)).toHaveLength(1);
 
+        // Same clientMutationId with DIFFERENT recordId/payload must be rejected as 409 conflict
+        const conflictRes = await coord2.executeLedgerCommand({
+          kind: 'emanet_delete',
+          clientMutationId: 'mut_del_1',
+          recordId: 'e_other',
+        });
+        expect(conflictRes.ok).toBe(false);
+        expect(conflictRes.conflict).toBe(true);
+
         // Now restore from trash through the restarted SQLite coordinator
         const trashId = Object.keys(mockRtdb.state.trash)[0];
         const restoreRes = await coord2.executeLedgerCommand({
@@ -251,6 +268,23 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
         expect(restoreRes.ok).toBe(true);
         expect(mockRtdb.state.emanets.e_init).toBeDefined();
         expect(Object.keys(mockRtdb.state.trash)).toHaveLength(0);
+
+        // Permanent record e_init MUST still be editable even after earlier delete/restore timeouts!
+        const updateAfterRestore = await coord2.executeLedgerCommand({
+          kind: 'emanet_save',
+          clientMutationId: 'mut_upd_after_restore',
+          mode: 'update',
+          record: {
+            id: 'e_init',
+            musteriId: 'c1',
+            turId: 't1',
+            islemTipi: 'emanet-birak',
+            miktar: 110,
+            aciklama: 'Kurtarma sonrası güncelleme',
+          },
+        });
+        expect(updateAfterRestore.ok).toBe(true);
+        expect((mockRtdb.state.emanets.e_init as Record<string, unknown>).miktar).toBe(110);
       } finally {
         db.close();
         fs.rmSync(dbPath, { force: true });
@@ -387,16 +421,34 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
             return sendJson(200, { idToken, expiresIn: '3600' });
           }
 
-          // 3. Gemini generateContent mock (verifies NO customer PII is leaked in payload)
+          // 3. Gemini generateContent & audio transcribe mock (verifies NO customer PII is leaked in payload)
           if (reqUrl.pathname.startsWith('/gemini/models/') && req.method === 'POST') {
             const reqJson = JSON.parse(rawBody) as {
-              contents?: Array<{ parts?: Array<{ text?: string }> }>;
+              contents?: Array<{ parts?: Array<{ text?: string; inlineData?: { mimeType?: string; data?: string } }> }>;
               systemInstruction?: { parts?: Array<{ text?: string }> };
             };
             geminiRequests.push(reqJson);
-            const prompt = reqJson.contents?.[0]?.parts?.[0]?.text || '';
 
-            const intentObj = prompt.toLowerCase().includes('iade')
+            if (reqUrl.pathname.includes('transcribe')) {
+              const inlineData = reqJson.contents?.[0]?.parts?.find((p) => p.inlineData)?.inlineData;
+              if (!inlineData?.data) {
+                return sendJson(400, { error: { message: 'Missing audio inlineData' } });
+              }
+              const decodedMarker = Buffer.from(inlineData.data, 'base64').toString('utf8');
+              const transcriptText = decodedMarker.includes('EMPTY_AUDIO')
+                ? ''
+                : 'Ahmet Yılmaz 15 gram has altın emanet bırak';
+              return sendJson(200, {
+                candidates: [{ content: { parts: [{ text: transcriptText }] } }],
+              });
+            }
+
+            const prompt = reqJson.contents?.[0]?.parts?.[0]?.text || '';
+            const lowerPrompt = prompt.toLowerCase();
+            const matchedAmount = prompt.match(/(\d+(?:[.,]\d+)?)/);
+            const parsedNum = matchedAmount ? Number(matchedAmount[1].replace(',', '.')) : 10;
+
+            const intentObj = lowerPrompt.includes('iade')
               ? {
                   intent: 'mutate_emanet',
                   customerQuery: 'Ahmet Yılmaz',
@@ -405,7 +457,7 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
                   amount: 60,
                   note: 'Test iade',
                 }
-              : prompt.toLowerCase().includes('bakiye')
+              : lowerPrompt.includes('bakiye')
                 ? {
                     intent: 'query_customer_balance',
                     customerQuery: 'Ahmet Yılmaz',
@@ -415,7 +467,7 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
                     customerQuery: 'Ahmet Yılmaz',
                     typeQuery: 'Has Altın',
                     emanetIslemTipi: 'emanet-birak',
-                    amount: 10,
+                    amount: parsedNum,
                   };
 
             return sendJson(200, {
@@ -423,9 +475,28 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
             });
           }
 
-          // 4. Telegram Bot API mock
+          // 4. Telegram Bot API & File Download mock
+          if (reqUrl.pathname.startsWith('/telegram/file/bot')) {
+            const bytes = reqUrl.pathname.includes('empty')
+              ? Buffer.from('EMPTY_AUDIO_MARKER')
+              : Buffer.from('OGG_MOCK_AUDIO_BYTES');
+            res.writeHead(200, { 'Content-Type': 'audio/ogg' });
+            res.end(bytes);
+            return;
+          }
+
           if (reqUrl.pathname.startsWith('/telegram/bot')) {
             const method = reqUrl.pathname.split('/').pop() || '';
+            if (method === 'getFile') {
+              const payload = JSON.parse(rawBody || '{}') as { file_id?: string };
+              const fileId = reqUrl.searchParams.get('file_id') || payload.file_id || '';
+              const filePath =
+                fileId === 'voice_empty' ? 'voice/empty_msg.oga' : 'voice/msg_123.oga';
+              return sendJson(200, {
+                ok: true,
+                result: { file_id: fileId, file_path: filePath },
+              });
+            }
             sentTelegramMessages.push({
               method,
               payload: JSON.parse(rawBody || '{}') as Record<string, unknown>,
@@ -483,6 +554,12 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
 
             if (req.method === 'PATCH' && !collection) {
               const updates = JSON.parse(rawBody) as Record<string, unknown>;
+              for (const k of Object.keys(updates)) {
+                const [col, id] = k.split('/');
+                if (col !== 'katipRevoked' && col !== 'katipLogs' && id && rtdbState.katipRevoked?.[id]) {
+                  return sendJson(403, { error: `Revoked by katipRevoked barrier (${id})` });
+                }
+              }
               for (const [k, v] of Object.entries(updates)) {
                 const [col, id] = k.split('/');
                 if (!col || !id) continue;
@@ -694,6 +771,7 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
             turId: 't1',
             islemTipi: 'emanet-al',
             miktar: 60,
+            aciklama: 'Web manuel iade',
           },
         }),
       });
@@ -702,6 +780,30 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
         expect(replayJson.ok).toBe(true);
         expect(replayJson.idempotentReplay).toBe(true);
       }
+
+      // 3b. Reuse same clientMutationId with DIFFERENT payload -> MUST return HTTP 409 conflict!
+      const conflictRes = await worker.fetch('http://localhost/api/ledger/emanet/save', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          clientMutationId: 'race_web_mut_1',
+          mode: 'create',
+          record: {
+            musteriId: 'c1',
+            turId: 't1',
+            islemTipi: 'emanet-al',
+            miktar: 70,
+            aciklama: 'Değiştirilmiş tutar',
+          },
+        }),
+      });
+      expect(conflictRes.status).toBe(409);
+      const conflictJson = (await conflictRes.json()) as { ok: boolean; conflict?: boolean };
+      expect(conflictJson.ok).toBe(false);
+      expect(conflictJson.conflict).toBe(true);
 
       // 4. Web ledger customer create + debt save via Option B endpoints
       const custRes = await worker.fetch('http://localhost/api/ledger/customer/save', {
@@ -718,6 +820,65 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
       });
       expect(custRes.status).toBe(200);
       expect(rtdbState.customers.cust_cust_mut_99).toBeDefined();
+
+      // 5. Duplicate type name rejection, strict settings allowlist, and atomic backup validation
+      const dupTypeRes = await worker.fetch('http://localhost/api/ledger/type/save', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          clientMutationId: 'dup_type_1',
+          mode: 'create',
+          emanetType: { isim: 'has altın', takipSekli: 'gram', sembol: 'Au', renk: '#B38B3F' },
+        }),
+      });
+      expect(dupTypeRes.status).toBe(400);
+
+      const badSettingsRes = await worker.fetch('http://localhost/api/ledger/settings/save', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          clientMutationId: 'bad_set_1',
+          settings: { theme: 'dark', injectedEvilKey: true },
+        }),
+      });
+      expect(badSettingsRes.status).toBe(400);
+
+      const badBackupRes = await worker.fetch('http://localhost/api/ledger/backup/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          clientMutationId: 'bad_bak_1',
+          payload: {
+            version: '1.0.0',
+            customers: { c1: rtdbState.customers.c1 },
+            emanetTypes: { t1: rtdbState.emanetTypes.t1 },
+            emanets: {
+              e_orphan: {
+                id: 'e_orphan',
+                musteriId: 'missing_customer',
+                turId: 't1',
+                islemTipi: 'emanet-birak',
+                miktar: 10,
+              },
+            },
+            debts: {},
+            settings: { theme: 'light', autoBackup: false, backupFrequency: 'weekly' },
+          },
+        }),
+      });
+      expect(badBackupRes.status).toBe(400);
+      // Existing customers & emanets must remain untouched on invalid backup
+      expect(rtdbState.customers.cust_cust_mut_99).toBeDefined();
+      expect(rtdbState.emanets.e1).toBeDefined();
     });
 
     it('Telegram webhook doğrulama, yetki engeli, yinelenen updateId engeli, sesli mesaj ve inline onay akışı workerd üzerinde çalışır', async () => {
@@ -827,7 +988,14 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
       }, 0);
       expect(finalTotal).toBe(50);
 
-      // 6. Voice message placeholder reply without ledger mutation
+      // 6. Voice message: download -> Gemini gemini-3.5-transcribe -> KÂTİP confirmation keyboard -> callback confirm!
+      const totalBeforeVoice = Object.values(rtdbState.emanets).reduce<number>((sum, rawRec) => {
+        const rec = rawRec as Record<string, unknown>;
+        const amt = Number(rec.miktar);
+        return rec.islemTipi === 'emanet-birak' ? sum + amt : sum - amt;
+      }, 0);
+      expect(totalBeforeVoice).toBe(50);
+
       const voiceRes = await worker.fetch('http://localhost/telegram/webhook', {
         method: 'POST',
         headers: {
@@ -840,13 +1008,79 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
             message_id: 5,
             from: { id: 777888 },
             chat: { id: 777888 },
-            voice: { file_id: 'voice_123', duration: 4 },
+            voice: { file_id: 'voice_123', duration: 4, mime_type: 'audio/ogg' },
           },
         }),
       });
       expect(voiceRes.status).toBe(200);
-      const lastMsg = sentTelegramMessages[sentTelegramMessages.length - 1];
-      expect(String(lastMsg.payload.text)).toContain('Sesli mesajlar');
+      const voiceReply = sentTelegramMessages[sentTelegramMessages.length - 1];
+      expect(String(voiceReply.payload.text)).toContain('Algılanan komut');
+      expect(String(voiceReply.payload.text)).toContain('15');
+      const voiceMarkup = voiceReply.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      };
+      const voiceConfirmCb = voiceMarkup.inline_keyboard[0][0].callback_data;
+      expect(voiceConfirmCb.startsWith('katip_confirm:')).toBe(true);
+
+      // Nothing written to RTDB BEFORE callback confirmation!
+      const totalBeforeVoiceConfirm = Object.values(rtdbState.emanets).reduce<number>(
+        (sum, rawRec) => {
+          const rec = rawRec as Record<string, unknown>;
+          const amt = Number(rec.miktar);
+          return rec.islemTipi === 'emanet-birak' ? sum + amt : sum - amt;
+        },
+        0,
+      );
+      expect(totalBeforeVoiceConfirm).toBe(50);
+
+      // Callback confirmation applies +15g (50 -> 65g)
+      const voiceCbRes = await worker.fetch('http://localhost/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'tg_super_secret_42',
+        },
+        body: JSON.stringify({
+          update_id: 5005,
+          callback_query: {
+            id: 'cbq_voice_1',
+            from: { id: 777888 },
+            message: { message_id: 6, chat: { id: 777888 } },
+            data: voiceConfirmCb,
+          },
+        }),
+      });
+      expect(voiceCbRes.status).toBe(200);
+      const totalAfterVoiceConfirm = Object.values(rtdbState.emanets).reduce<number>(
+        (sum, rawRec) => {
+          const rec = rawRec as Record<string, unknown>;
+          const amt = Number(rec.miktar);
+          return rec.islemTipi === 'emanet-birak' ? sum + amt : sum - amt;
+        },
+        0,
+      );
+      expect(totalAfterVoiceConfirm).toBe(65);
+
+      // 7. Empty/unrecognizable Telegram voice returns helpful Turkish error without mutating
+      const emptyVoiceRes = await worker.fetch('http://localhost/telegram/webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'tg_super_secret_42',
+        },
+        body: JSON.stringify({
+          update_id: 5006,
+          message: {
+            message_id: 7,
+            from: { id: 777888 },
+            chat: { id: 777888 },
+            voice: { file_id: 'voice_empty', duration: 2, mime_type: 'audio/ogg' },
+          },
+        }),
+      });
+      expect(emptyVoiceRes.status).toBe(200);
+      const emptyReply = sentTelegramMessages[sentTelegramMessages.length - 1];
+      expect(String(emptyReply.payload.text)).toMatch(/komut algılanamadı/i);
     });
   });
 

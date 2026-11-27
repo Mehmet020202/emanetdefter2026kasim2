@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  foldTurkish,
   getNextCustomerSira,
   isDuplicateCustomerName,
+  isDuplicateTypeName,
   normalizeCustomerName,
   validateBackupJson,
   validateDebtPaymentAmount,
@@ -106,5 +108,24 @@ describe('validators, export escaping, and security helpers', () => {
     expect(escapeHtml('<script>alert("xss")</script>')).toBe(
       '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;',
     );
+  });
+
+  it('prevents duplicate emanetType names with Turkish case-folding', () => {
+    const types = [
+      {
+        id: 't1',
+        isim: '24 Ayar Has Altın',
+        takipSekli: 'gram' as const,
+        sembol: 'Au',
+        renk: '#B38B3F',
+        aciklama: '',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+    expect(foldTurkish('  İğdır Şubesi  ')).toBe('igdir subesi');
+    expect(isDuplicateTypeName(types, '24 ayar has altın')).toBe(true);
+    expect(isDuplicateTypeName(types, '24 AYAR HAS ALTIN', 't1')).toBe(false);
+    expect(isDuplicateTypeName(types, '22 Ayar Bilezik')).toBe(false);
   });
 });

@@ -51,6 +51,7 @@ const SAMPLE_COMMANDS: string[] = [
   "Ahmet'in 10 gram has altın emanetini iade al.",
   'Yeni altın türü oluştur, 22 ayar Trabzon hasır.',
   'Bugün hangi işlemler yapıldı?',
+  'Genel bakiye raporu oluştur.',
 ];
 
 interface KatipPanelProps {
@@ -75,6 +76,8 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const voiceSessionRef = useRef<VoiceRecognitionSession | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const sendLockRef = useRef(false);
+  const actionLockSetRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -107,8 +110,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const submitCommand = useCallback(
     async (rawText: string, inputMode: 'text' | 'voice' = 'text') => {
       const text = rawText.trim();
-      if (!text || isSending) return;
+      if (!text || sendLockRef.current) return;
 
+      sendLockRef.current = true;
       setVoiceError(null);
       const userEntry: KatipChatEntry = {
         id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -150,6 +154,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'KÂTİP komut işlenemedi.';
+        if (inputMode === 'text') {
+          setInputText((curr) => (curr ? curr : text));
+        }
         setMessages((prev) => [
           ...prev,
           {
@@ -162,10 +169,11 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         ]);
         toast.error('KÂTİP hatası', msg);
       } finally {
+        sendLockRef.current = false;
         setIsSending(false);
       }
     },
-    [isSending, clientOptions, autoSpeak, ttsSupported, toast],
+    [clientOptions, autoSpeak, ttsSupported, toast],
   );
 
   const handleToggleMicrophone = () => {
@@ -221,6 +229,8 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const handleConfirmAction = async (entry: KatipChatEntry) => {
     if (!entry.actionId || entry.actionState !== 'pending') return;
+    if (actionLockSetRef.current.has(entry.actionId)) return;
+    actionLockSetRef.current.add(entry.actionId);
 
     setMessages((prev) =>
       prev.map((m) => (m.id === entry.id ? { ...m, actionState: 'confirming' } : m)),
@@ -272,11 +282,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         ),
       );
       toast.error('Onay hatası', msg);
+    } finally {
+      actionLockSetRef.current.delete(entry.actionId);
     }
   };
 
   const handleCancelAction = async (entry: KatipChatEntry) => {
     if (!entry.actionId || entry.actionState !== 'pending') return;
+    if (actionLockSetRef.current.has(entry.actionId)) return;
+    actionLockSetRef.current.add(entry.actionId);
 
     setMessages((prev) =>
       prev.map((m) => (m.id === entry.id ? { ...m, actionState: 'cancelling' } : m)),
@@ -309,6 +323,8 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         ),
       );
       toast.error('İptal hatası', msg);
+    } finally {
+      actionLockSetRef.current.delete(entry.actionId);
     }
   };
 
@@ -331,6 +347,30 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     setVoiceError(null);
   };
 
+  const statusBadge = !workerEnabled
+    ? {
+        label: 'Worker Bağlantısı Eksik',
+        className:
+          'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]',
+      }
+    : isListening
+      ? {
+          label: 'Ses Dinleniyor',
+          className:
+            'border-[#B91C1C]/35 bg-[#B91C1C]/10 text-[#B91C1C] dark:border-[#F87171]/35 dark:text-[#F87171]',
+        }
+      : isSending
+        ? {
+            label: 'İşleniyor',
+            className:
+              'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]',
+          }
+        : {
+            label: 'Hazır · Onaylı Mod',
+            className:
+              'border-[#15803D]/30 bg-[#15803D]/10 text-[#15803D] dark:border-[#4ADE80]/30 dark:text-[#4ADE80]',
+          };
+
   return (
     <div
       className={`flex flex-col rounded-xl border border-[#E5DFD3] bg-[#FFFFFF] dark:border-[#2C2A25] dark:bg-[#181714] ${
@@ -340,10 +380,17 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EFEAE0] px-4 py-3 sm:px-5 dark:border-[#2B2924]">
         <div className="min-w-0">
-          <h2 className="font-display text-sm font-bold tracking-tight text-[#1A1917] sm:text-base dark:text-[#F4F0E8]">
-            KÂTİP Defter Asistanı
-          </h2>
-          <p className="text-xs text-[#6B665D] dark:text-[#A69F93]">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-display text-sm font-bold tracking-tight text-[#1A1917] sm:text-base dark:text-[#F4F0E8]">
+              KÂTİP Defter Asistanı
+            </h2>
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${statusBadge.className}`}
+            >
+              {statusBadge.label}
+            </span>
+          </div>
+          <p className="mt-0.5 text-xs text-[#6B665D] dark:text-[#A69F93]">
             Yazılı veya sesli Türkçe komutlarla bakiye sorgulayın, onaylı kayıt oluşturun
           </p>
         </div>
@@ -384,7 +431,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
       {/* Worker URL Missing Notice */}
       {!workerEnabled && (
         <div className="border-b border-[#B38B3F]/30 bg-[#FAF5E9] px-4 py-2.5 text-xs text-[#6B501B] sm:px-5 dark:border-[#C9A45C]/25 dark:bg-[#241E14] dark:text-[#E5C57B]">
-          KÂTİP sunucu adresi (<code>VITE_KATIP_WORKER_URL</code>) henüz tanımlanmadığı için komutlar şu anda sunucuya iletilemez. Yerel Worker çalışıyorken adresi tanımlayarak etkinleştirebilirsiniz.
+          KÂTİP sunucu adresi (<code>VITE_KATIP_WORKER_URL</code>) henüz yapılandırılmadığı için defter komutları sunucuya iletilemez ve doğrudan veritabanı yazımı güvenlik gereği devre dışıdır.
         </div>
       )}
 
@@ -412,9 +459,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
             </div>
 
             <div className="border-t border-[#EFEAE0] pt-3 text-xs text-[#6B665D] dark:border-[#2B2924] dark:text-[#A69F93]">
-              Tüm finansal değişiklikler, yeni müşteri veya altın türü oluşturma işlemleri siz{' '}
+              Tüm finansal değişiklikler, müşteri veya altın türü işlemleri siz{' '}
               <strong className="font-semibold text-[#1A1917] dark:text-[#F4F0E8]">
-                Onayla ve Kaydet
+                Onayla
               </strong>{' '}
               butonuna basmadan veritabanına yazılmaz.
             </div>
@@ -457,9 +504,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
                     <StatementCard statement={entry.statementPayload} />
                   )}
 
-                  {/* Confirmation Controls */}
+                  {/* Confirmation Card & Controls */}
                   {entry.responseKind === 'needs_confirmation' && entry.actionId && (
-                    <div className="mt-3 border-t border-[#E5DFD3] pt-3 dark:border-[#32302A]">
+                    <div className="mt-3 rounded-lg border border-[#B38B3F]/35 bg-white p-3 dark:border-[#C9A45C]/30 dark:bg-[#141311]">
+                      {entry.summary && (
+                        <div className="mb-2.5 whitespace-pre-line border-b border-[#EFEAE0] pb-2 text-xs font-medium text-[#1A1917] dark:border-[#2B2924] dark:text-[#F4F0E8]">
+                          {entry.summary}
+                        </div>
+                      )}
+
                       {entry.actionState === 'pending' && (
                         <div className="flex flex-wrap items-center gap-2">
                           <button
@@ -468,7 +521,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
                             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#15803D] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#166534] dark:bg-[#22C55E] dark:text-[#0F1A12] dark:hover:bg-[#16A34A]"
                           >
                             <Check className="h-3.5 w-3.5" />
-                            <span>Onayla ve Kaydet</span>
+                            <span>Onayla</span>
                           </button>
                           <button
                             type="button"
@@ -476,7 +529,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
                             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#D5CEC0] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#524E46] transition-colors hover:bg-[#F3EFE6] dark:border-[#3A3730] dark:bg-[#181714] dark:text-[#CFC9BD] dark:hover:bg-[#262520]"
                           >
                             <X className="h-3.5 w-3.5" />
-                            <span>İptal Et</span>
+                            <span>Vazgeç</span>
                           </button>
                         </div>
                       )}
@@ -498,7 +551,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
                       {entry.actionState === 'cancelled' && (
                         <p className="text-xs font-medium text-[#6B665D] dark:text-[#A69F93]">
-                          İptal edildi: {entry.actionResultMessage || 'Herhangi bir değişiklik yapılmadı.'}
+                          Vazgeçildi: {entry.actionResultMessage || 'Herhangi bir değişiklik yapılmadı.'}
                         </p>
                       )}
 

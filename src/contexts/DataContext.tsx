@@ -4,25 +4,9 @@ import { db } from '../lib/firebase';
 import { useAuth } from './AuthContext';
 import { useTheme } from './ThemeContext';
 import {
-  deleteCustomerWithRelatedToTrash,
-  deleteDebtToTrash,
-  deleteEmanetToTrash,
-  deleteEmanetTypeToTrash,
-  emptyTrashBucket,
-  generateRecordId,
-  importValidatedBackup,
-  permanentlyDeleteTrashItems,
-  restoreTrashRecord,
-  saveCustomer,
-  saveDebtRecord,
-  saveEmanetRecord,
-  saveEmanetType,
-  saveSettings,
-  updateCustomerFields,
-} from '../lib/database';
-import {
   getNextCustomerSira,
   isDuplicateCustomerName,
+  isDuplicateTypeName,
   sanitizeCustomerRecord,
   sanitizeDebtRecord,
   sanitizeEmanetRecord,
@@ -37,7 +21,15 @@ import {
   createClientMutationId,
   executeLedgerCommand,
   isWorkerCoordinatorEnabled,
+  KatipClientError,
+  type LedgerCommand,
+  type LedgerCommandResult,
 } from '../lib/katipClient';
+import {
+  acquirePendingMutation,
+  clearPendingMutation,
+  shouldRetainPendingMutationOnError,
+} from '../lib/pendingMutations';
 import type {
   AppSettings,
   BorcIslemTipi,
@@ -49,12 +41,53 @@ import type {
   TrashRecord,
 } from '../types';
 
-function assertOnlineForCoordinator(isRtdbConnected: boolean) {
+function assertWorkerAndConnection(isRtdbConnected: boolean) {
+  if (!isWorkerCoordinatorEnabled()) {
+    throw new KatipClientError(
+      'KÂTİP Worker sunucu adresi (VITE_KATIP_WORKER_URL) yapılandırılmadığı için işlem sunucuya iletilemedi. Doğrudan veritabanı yazımı güvenlik gereği devre dışıdır.',
+      503,
+    );
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     throw new Error('İnternet bağlantısı yok. Çevrimdışıyken değişiklik kaydedilemez.');
   }
   if (!isRtdbConnected) {
     throw new Error('Veritabanı sunucusuna şu anda ulaşılamıyor. Lütfen bağlantınızı kontrol edin.');
+  }
+}
+
+async function runIdempotentLedgerCommand<TData = unknown>(params: {
+  uid: string;
+  scopeKey: string;
+  prefix: string;
+  deterministicInput: unknown;
+  buildCommand: (clientMutationId: string, frozenIso: string) => LedgerCommand;
+}): Promise<{ result: LedgerCommandResult<TData>; clientMutationId: string; frozenIso: string }> {
+  const { clientMutationId, frozenIso } = acquirePendingMutation({
+    uid: params.uid,
+    scopeKey: params.scopeKey,
+    prefix: params.prefix,
+    deterministicInput: params.deterministicInput,
+  });
+
+  try {
+    const command = params.buildCommand(clientMutationId, frozenIso);
+    const result = await executeLedgerCommand<TData>(command);
+    clearPendingMutation({
+      uid: params.uid,
+      scopeKey: params.scopeKey,
+      clientMutationId,
+    });
+    return { result, clientMutationId, frozenIso };
+  } catch (err) {
+    if (!shouldRetainPendingMutationOnError(err)) {
+      clearPendingMutation({
+        uid: params.uid,
+        scopeKey: params.scopeKey,
+        clientMutationId,
+      });
+    }
+    throw err;
   }
 }
 
@@ -433,20 +466,14 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .map((t) => t.id);
 
     cleanedExpiredRef.current = user.uid;
-    if (expiredIds.length > 0) {
-      if (isWorkerCoordinatorEnabled()) {
-        executeLedgerCommand({
-          kind: 'trash_delete_permanent',
-          clientMutationId: createClientMutationId('autoexp'),
-          trashIds: expiredIds,
-        }).catch(() => {
-          // Non-blocking auto-cleanup
-        });
-      } else {
-        permanentlyDeleteTrashItems(user.uid, expiredIds, isRtdbConnected).catch(() => {
-          // Non-blocking auto-cleanup
-        });
-      }
+    if (expiredIds.length > 0 && isWorkerCoordinatorEnabled()) {
+      executeLedgerCommand({
+        kind: 'trash_delete_permanent',
+        clientMutationId: createClientMutationId('autoexp'),
+        trashIds: expiredIds,
+      }).catch(() => {
+        // Non-blocking auto-cleanup
+      });
     }
   }, [user, isOnline, isRtdbConnected, trash]);
 
@@ -480,7 +507,6 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (isDuplicateCustomerName(customers, ad, soyad)) {
         throw new Error('Bu ad ve soyad ile kayıtlı bir müşteri zaten mevcut.');
       }
-      const now = new Date().toISOString();
       const cleanFields = {
         ad,
         soyad,
@@ -490,38 +516,31 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         not: (input.not || '').trim(),
       };
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        const result = await executeLedgerCommand<Customer>({
+      assertWorkerAndConnection(effectiveConnected);
+      const { result, frozenIso } = await runIdempotentLedgerCommand<Customer>({
+        uid: user.uid,
+        scopeKey: 'customer_save:create',
+        prefix: 'cust',
+        deterministicInput: { kind: 'customer_save', mode: 'create', ...cleanFields },
+        buildCommand: (clientMutationId, createdAt) => ({
           kind: 'customer_save',
-          clientMutationId: createClientMutationId('cust'),
+          clientMutationId,
           mode: 'create',
           customer: {
             ...cleanFields,
-            createdAt: now,
+            createdAt,
           },
-        });
-        return (
-          result.data ?? {
-            id: result.recordId || generateRecordId(user.uid, 'customers'),
-            ...cleanFields,
-            sira: getNextCustomerSira(customers),
-            createdAt: now,
-            updatedAt: now,
-          }
-        );
-      }
-
-      const id = generateRecordId(user.uid, 'customers');
-      const customer: Customer = {
-        id,
-        ...cleanFields,
-        sira: getNextCustomerSira(customers),
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveCustomer(user.uid, customer, effectiveConnected);
-      return customer;
+        }),
+      });
+      return (
+        result.data ?? {
+          id: result.recordId || createClientMutationId('cust'),
+          ...cleanFields,
+          sira: getNextCustomerSira(customers),
+          createdAt: frozenIso,
+          updatedAt: frozenIso,
+        }
+      );
     },
     [user, customers, effectiveConnected],
   );
@@ -556,21 +575,27 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         not: (input.not || '').trim(),
       };
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `customer_save:update:${customerId}`,
+        prefix: 'custupd',
+        deterministicInput: {
           kind: 'customer_save',
-          clientMutationId: createClientMutationId('custupd'),
+          mode: 'update',
+          id: customerId,
+          ...cleanFields,
+        },
+        buildCommand: (clientMutationId) => ({
+          kind: 'customer_save',
+          clientMutationId,
           mode: 'update',
           customer: {
             id: customerId,
             ...cleanFields,
           },
-        });
-        return;
-      }
-
-      await updateCustomerFields(user.uid, customerId, cleanFields, effectiveConnected);
+        }),
+      });
     },
     [user, customers, effectiveConnected],
   );
@@ -578,28 +603,20 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteCustomer = useCallback(
     async (customer: Customer) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `customer_delete:${customer.id}`,
+        prefix: 'custdel',
+        deterministicInput: { kind: 'customer_delete', customerId: customer.id },
+        buildCommand: (clientMutationId) => ({
           kind: 'customer_delete',
-          clientMutationId: createClientMutationId('custdel'),
+          clientMutationId,
           customerId: customer.id,
-        });
-        return;
-      }
-
-      const relatedEmanets = emanets.filter((e) => e.musteriId === customer.id);
-      const relatedDebts = debts.filter((d) => d.musteriId === customer.id);
-      await deleteCustomerWithRelatedToTrash(
-        user.uid,
-        customer,
-        relatedEmanets,
-        relatedDebts,
-        effectiveConnected,
-      );
+        }),
+      });
     },
-    [user, emanets, debts, effectiveConnected],
+    [user, effectiveConnected],
   );
 
   const addEmanetType = useCallback(
@@ -613,7 +630,9 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!user) throw new Error('Oturum açık değil.');
       const isim = input.isim.trim();
       if (!isim) throw new Error('Tür ismi zorunludur.');
-      const now = new Date().toISOString();
+      if (isDuplicateTypeName(emanetTypes, isim)) {
+        throw new Error('Bu isimde bir emanet türü zaten mevcut.');
+      }
       const cleanType = {
         isim,
         takipSekli: normalizeTakipSekli(input.takipSekli),
@@ -622,38 +641,32 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         aciklama: (input.aciklama || '').trim(),
       };
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        const result = await executeLedgerCommand<EmanetType>({
+      assertWorkerAndConnection(effectiveConnected);
+      const { result, frozenIso } = await runIdempotentLedgerCommand<EmanetType>({
+        uid: user.uid,
+        scopeKey: 'type_save:create',
+        prefix: 'type',
+        deterministicInput: { kind: 'type_save', mode: 'create', ...cleanType },
+        buildCommand: (clientMutationId, createdAt) => ({
           kind: 'type_save',
-          clientMutationId: createClientMutationId('type'),
+          clientMutationId,
           mode: 'create',
           emanetType: {
             ...cleanType,
-            createdAt: now,
+            createdAt,
           },
-        });
-        return (
-          result.data ?? {
-            id: result.recordId || generateRecordId(user.uid, 'emanetTypes'),
-            ...cleanType,
-            createdAt: now,
-            updatedAt: now,
-          }
-        );
-      }
-
-      const id = generateRecordId(user.uid, 'emanetTypes');
-      const newType: EmanetType = {
-        id,
-        ...cleanType,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveEmanetType(user.uid, newType, effectiveConnected);
-      return newType;
+        }),
+      });
+      return (
+        result.data ?? {
+          id: result.recordId || createClientMutationId('type'),
+          ...cleanType,
+          createdAt: frozenIso,
+          updatedAt: frozenIso,
+        }
+      );
     },
-    [user, effectiveConnected],
+    [user, emanetTypes, effectiveConnected],
   );
 
   const updateEmanetType = useCallback(
@@ -672,36 +685,34 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!existing) throw new Error('Güncellenecek tür bulunamadı.');
       const isim = input.isim.trim();
       if (!isim) throw new Error('Tür ismi zorunludur.');
-      const updated: EmanetType = {
-        ...existing,
+      if (isDuplicateTypeName(emanetTypes, isim, typeId)) {
+        throw new Error('Bu isimde başka bir emanet türü zaten mevcut.');
+      }
+      const cleanPatch = {
         isim,
         takipSekli: normalizeTakipSekli(input.takipSekli),
         sembol: input.sembol.trim() || existing.sembol,
         renk: input.renk.trim() || existing.renk,
         aciklama: (input.aciklama || '').trim(),
-        updatedAt: new Date().toISOString(),
       };
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `type_save:update:${typeId}`,
+        prefix: 'typeupd',
+        deterministicInput: { kind: 'type_save', mode: 'update', id: typeId, ...cleanPatch },
+        buildCommand: (clientMutationId) => ({
           kind: 'type_save',
-          clientMutationId: createClientMutationId('typeupd'),
+          clientMutationId,
           mode: 'update',
           emanetType: {
             id: typeId,
-            isim: updated.isim,
-            takipSekli: updated.takipSekli,
-            sembol: updated.sembol,
-            renk: updated.renk,
-            aciklama: updated.aciklama,
+            ...cleanPatch,
             createdAt: existing.createdAt,
           },
-        });
-        return;
-      }
-
-      await saveEmanetType(user.uid, updated, effectiveConnected);
+        }),
+      });
     },
     [user, emanetTypes, effectiveConnected],
   );
@@ -709,18 +720,18 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteEmanetType = useCallback(
     async (emanetType: EmanetType) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `type_delete:${emanetType.id}`,
+        prefix: 'typedel',
+        deterministicInput: { kind: 'type_delete', typeId: emanetType.id },
+        buildCommand: (clientMutationId) => ({
           kind: 'type_delete',
-          clientMutationId: createClientMutationId('typedel'),
+          clientMutationId,
           typeId: emanetType.id,
-        });
-        return;
-      }
-
-      await deleteEmanetTypeToTrash(user.uid, emanetType, effectiveConnected);
+        }),
+      });
     },
     [user, effectiveConnected],
   );
@@ -744,17 +755,29 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const check = validateReturnAmount(emanets, input.musteriId, input.turId, input.miktar);
         if (!check.valid) throw new Error(check.message || 'İade miktarı geçersiz.');
       }
-      const now = new Date().toISOString();
       const aciklama =
         (input.aciklama || '').trim() ||
         (input.islemTipi === 'emanet-birak' ? 'Emanet eklendi' : 'Emanet iade edildi');
-      const tarih = toIsoStringSafe(input.tarih, now);
+      const explicitTarih = input.tarih ? toIsoStringSafe(input.tarih) : '';
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        const result = await executeLedgerCommand<EmanetRecord>({
+      assertWorkerAndConnection(effectiveConnected);
+      const { result, frozenIso } = await runIdempotentLedgerCommand<EmanetRecord>({
+        uid: user.uid,
+        scopeKey: 'emanet_save:create',
+        prefix: 'eman',
+        deterministicInput: {
           kind: 'emanet_save',
-          clientMutationId: createClientMutationId('eman'),
+          mode: 'create',
+          musteriId: input.musteriId,
+          turId: input.turId,
+          islemTipi: input.islemTipi,
+          miktar: Number(input.miktar),
+          aciklama,
+          explicitTarih,
+        },
+        buildCommand: (clientMutationId, createdAt) => ({
+          kind: 'emanet_save',
+          clientMutationId,
           mode: 'create',
           record: {
             musteriId: input.musteriId,
@@ -762,39 +785,25 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             islemTipi: input.islemTipi,
             miktar: Number(input.miktar),
             aciklama,
-            tarih,
-            createdAt: now,
+            tarih: explicitTarih || createdAt,
+            createdAt,
           },
-        });
-        return (
-          result.data ?? {
-            id: result.recordId || generateRecordId(user.uid, 'emanets'),
-            musteriId: input.musteriId,
-            turId: input.turId,
-            islemTipi: input.islemTipi,
-            miktar: Number(input.miktar),
-            aciklama,
-            tarih,
-            createdAt: now,
-            updatedAt: now,
-          }
-        );
-      }
-
-      const id = generateRecordId(user.uid, 'emanets');
-      const record: EmanetRecord = {
-        id,
-        musteriId: input.musteriId,
-        turId: input.turId,
-        islemTipi: input.islemTipi,
-        miktar: Number(input.miktar),
-        aciklama,
-        tarih,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveEmanetRecord(user.uid, record, effectiveConnected);
-      return record;
+        }),
+      });
+      const tarih = explicitTarih || frozenIso;
+      return (
+        result.data ?? {
+          id: result.recordId || createClientMutationId('eman'),
+          musteriId: input.musteriId,
+          turId: input.turId,
+          islemTipi: input.islemTipi,
+          miktar: Number(input.miktar),
+          aciklama,
+          tarih,
+          createdAt: frozenIso,
+          updatedAt: frozenIso,
+        }
+      );
     },
     [user, emanets, effectiveConnected],
   );
@@ -826,35 +835,30 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!check.valid) throw new Error(check.message || 'İade miktarı geçersiz.');
       }
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
-          kind: 'emanet_save',
-          clientMutationId: createClientMutationId('emanupd'),
-          mode: 'update',
-          record: {
-            id: record.id,
-            musteriId: record.musteriId,
-            turId: patch.turId,
-            islemTipi: nextType,
-            miktar: Number(patch.miktar),
-            aciklama: patch.aciklama.trim(),
-            tarih: record.tarih,
-            createdAt: record.createdAt,
-          },
-        });
-        return;
-      }
-
-      const updated: EmanetRecord = {
-        ...record,
+      const cleanPayload = {
+        id: record.id,
+        musteriId: record.musteriId,
         turId: patch.turId,
         islemTipi: nextType,
         miktar: Number(patch.miktar),
         aciklama: patch.aciklama.trim(),
-        updatedAt: new Date().toISOString(),
+        tarih: record.tarih,
+        createdAt: record.createdAt,
       };
-      await saveEmanetRecord(user.uid, updated, effectiveConnected);
+
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `emanet_save:update:${record.id}`,
+        prefix: 'emanupd',
+        deterministicInput: { kind: 'emanet_save', mode: 'update', ...cleanPayload },
+        buildCommand: (clientMutationId) => ({
+          kind: 'emanet_save',
+          clientMutationId,
+          mode: 'update',
+          record: cleanPayload,
+        }),
+      });
     },
     [user, emanets, effectiveConnected],
   );
@@ -862,18 +866,18 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteEmanet = useCallback(
     async (record: EmanetRecord) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `emanet_delete:${record.id}`,
+        prefix: 'emandel',
+        deterministicInput: { kind: 'emanet_delete', recordId: record.id },
+        buildCommand: (clientMutationId) => ({
           kind: 'emanet_delete',
-          clientMutationId: createClientMutationId('emandel'),
+          clientMutationId,
           recordId: record.id,
-        });
-        return;
-      }
-
-      await deleteEmanetToTrash(user.uid, record, effectiveConnected);
+        }),
+      });
     },
     [user, effectiveConnected],
   );
@@ -897,17 +901,29 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const check = validateDebtPaymentAmount(debts, input.musteriId, input.turId, input.miktar);
         if (!check.valid) throw new Error(check.message || 'Ödeme miktarı geçersiz.');
       }
-      const now = new Date().toISOString();
       const aciklama =
         (input.aciklama || '').trim() ||
         (input.islemTipi === 'borc-ver' ? 'Borç verildi' : 'Borç ödendi');
-      const tarih = toIsoStringSafe(input.tarih, now);
+      const explicitTarih = input.tarih ? toIsoStringSafe(input.tarih) : '';
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        const result = await executeLedgerCommand<DebtRecord>({
+      assertWorkerAndConnection(effectiveConnected);
+      const { result, frozenIso } = await runIdempotentLedgerCommand<DebtRecord>({
+        uid: user.uid,
+        scopeKey: 'debt_save:create',
+        prefix: 'debt',
+        deterministicInput: {
           kind: 'debt_save',
-          clientMutationId: createClientMutationId('debt'),
+          mode: 'create',
+          musteriId: input.musteriId,
+          turId: input.turId,
+          islemTipi: input.islemTipi,
+          miktar: Number(input.miktar),
+          aciklama,
+          explicitTarih,
+        },
+        buildCommand: (clientMutationId, createdAt) => ({
+          kind: 'debt_save',
+          clientMutationId,
           mode: 'create',
           record: {
             musteriId: input.musteriId,
@@ -915,39 +931,25 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
             islemTipi: input.islemTipi,
             miktar: Number(input.miktar),
             aciklama,
-            tarih,
-            createdAt: now,
+            tarih: explicitTarih || createdAt,
+            createdAt,
           },
-        });
-        return (
-          result.data ?? {
-            id: result.recordId || generateRecordId(user.uid, 'debts'),
-            musteriId: input.musteriId,
-            turId: input.turId,
-            islemTipi: input.islemTipi,
-            miktar: Number(input.miktar),
-            aciklama,
-            tarih,
-            createdAt: now,
-            updatedAt: now,
-          }
-        );
-      }
-
-      const id = generateRecordId(user.uid, 'debts');
-      const record: DebtRecord = {
-        id,
-        musteriId: input.musteriId,
-        turId: input.turId,
-        islemTipi: input.islemTipi,
-        miktar: Number(input.miktar),
-        aciklama,
-        tarih,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await saveDebtRecord(user.uid, record, effectiveConnected);
-      return record;
+        }),
+      });
+      const tarih = explicitTarih || frozenIso;
+      return (
+        result.data ?? {
+          id: result.recordId || createClientMutationId('debt'),
+          musteriId: input.musteriId,
+          turId: input.turId,
+          islemTipi: input.islemTipi,
+          miktar: Number(input.miktar),
+          aciklama,
+          tarih,
+          createdAt: frozenIso,
+          updatedAt: frozenIso,
+        }
+      );
     },
     [user, debts, effectiveConnected],
   );
@@ -979,35 +981,30 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (!check.valid) throw new Error(check.message || 'Ödeme miktarı geçersiz.');
       }
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
-          kind: 'debt_save',
-          clientMutationId: createClientMutationId('debtupd'),
-          mode: 'update',
-          record: {
-            id: record.id,
-            musteriId: record.musteriId,
-            turId: patch.turId,
-            islemTipi: nextType,
-            miktar: Number(patch.miktar),
-            aciklama: patch.aciklama.trim(),
-            tarih: record.tarih,
-            createdAt: record.createdAt,
-          },
-        });
-        return;
-      }
-
-      const updated: DebtRecord = {
-        ...record,
+      const cleanPayload = {
+        id: record.id,
+        musteriId: record.musteriId,
         turId: patch.turId,
         islemTipi: nextType,
         miktar: Number(patch.miktar),
         aciklama: patch.aciklama.trim(),
-        updatedAt: new Date().toISOString(),
+        tarih: record.tarih,
+        createdAt: record.createdAt,
       };
-      await saveDebtRecord(user.uid, updated, effectiveConnected);
+
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `debt_save:update:${record.id}`,
+        prefix: 'debtupd',
+        deterministicInput: { kind: 'debt_save', mode: 'update', ...cleanPayload },
+        buildCommand: (clientMutationId) => ({
+          kind: 'debt_save',
+          clientMutationId,
+          mode: 'update',
+          record: cleanPayload,
+        }),
+      });
     },
     [user, debts, effectiveConnected],
   );
@@ -1015,18 +1012,18 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const deleteDebt = useCallback(
     async (record: DebtRecord) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: `debt_delete:${record.id}`,
+        prefix: 'debtdel',
+        deterministicInput: { kind: 'debt_delete', recordId: record.id },
+        buildCommand: (clientMutationId) => ({
           kind: 'debt_delete',
-          clientMutationId: createClientMutationId('debtdel'),
+          clientMutationId,
           recordId: record.id,
-        });
-        return;
-      }
-
-      await deleteDebtToTrash(user.uid, record, effectiveConnected);
+        }),
+      });
     },
     [user, effectiveConnected],
   );
@@ -1034,54 +1031,59 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const restoreFromTrash = useCallback(
     async (item: TrashRecord) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        const result = await executeLedgerCommand<{ restoredEmanets: number; restoredDebts: number }>({
+      assertWorkerAndConnection(effectiveConnected);
+      const { result } = await runIdempotentLedgerCommand<{
+        restoredEmanets: number;
+        restoredDebts: number;
+      }>({
+        uid: user.uid,
+        scopeKey: `trash_restore:${item.id}`,
+        prefix: 'restore',
+        deterministicInput: { kind: 'trash_restore', trashId: item.id },
+        buildCommand: (clientMutationId) => ({
           kind: 'trash_restore',
-          clientMutationId: createClientMutationId('restore'),
+          clientMutationId,
           trashId: item.id,
-        });
-        return result.data ?? { restoredEmanets: 0, restoredDebts: 0 };
-      }
-
-      return restoreTrashRecord(user.uid, item, trash, customers, effectiveConnected);
+        }),
+      });
+      return result.data ?? { restoredEmanets: 0, restoredDebts: 0 };
     },
-    [user, trash, customers, effectiveConnected],
+    [user, effectiveConnected],
   );
 
   const permanentlyDeleteFromTrash = useCallback(
     async (trashIds: string[]) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      const sortedIds = [...trashIds].sort();
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: 'trash_delete_permanent',
+        prefix: 'trashdel',
+        deterministicInput: { kind: 'trash_delete_permanent', trashIds: sortedIds },
+        buildCommand: (clientMutationId) => ({
           kind: 'trash_delete_permanent',
-          clientMutationId: createClientMutationId('trashdel'),
+          clientMutationId,
           trashIds,
-        });
-        return;
-      }
-
-      await permanentlyDeleteTrashItems(user.uid, trashIds, effectiveConnected);
+        }),
+      });
     },
     [user, effectiveConnected],
   );
 
   const emptyTrash = useCallback(async () => {
     if (!user) throw new Error('Oturum açık değil.');
-
-    if (isWorkerCoordinatorEnabled()) {
-      assertOnlineForCoordinator(effectiveConnected);
-      await executeLedgerCommand({
+    assertWorkerAndConnection(effectiveConnected);
+    await runIdempotentLedgerCommand({
+      uid: user.uid,
+      scopeKey: 'trash_empty',
+      prefix: 'trashempty',
+      deterministicInput: { kind: 'trash_empty' },
+      buildCommand: (clientMutationId) => ({
         kind: 'trash_empty',
-        clientMutationId: createClientMutationId('trashempty'),
-      });
-      return;
-    }
-
-    await emptyTrashBucket(user.uid, effectiveConnected);
+        clientMutationId,
+      }),
+    });
   }, [user, effectiveConnected]);
 
   const updateSettings = useCallback(
@@ -1089,17 +1091,18 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!user) throw new Error('Oturum açık değil.');
       if (patch.theme) setTheme(patch.theme);
 
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: 'settings_save',
+        prefix: 'settings',
+        deterministicInput: { kind: 'settings_save', settings: patch },
+        buildCommand: (clientMutationId) => ({
           kind: 'settings_save',
-          clientMutationId: createClientMutationId('settings'),
+          clientMutationId,
           settings: patch,
-        });
-        return;
-      }
-
-      await saveSettings(user.uid, patch, effectiveConnected);
+        }),
+      });
     },
     [user, effectiveConnected, setTheme],
   );
@@ -1107,27 +1110,27 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const importBackup = useCallback(
     async (payload: ParsedBackupPayload) => {
       if (!user) throw new Error('Oturum açık değil.');
-
-      if (isWorkerCoordinatorEnabled()) {
-        assertOnlineForCoordinator(effectiveConnected);
-        await executeLedgerCommand({
+      assertWorkerAndConnection(effectiveConnected);
+      const importPayload = {
+        version: payload.version,
+        exportedAt: payload.exportedAt,
+        customers: payload.customers,
+        emanets: payload.emanets,
+        debts: payload.debts,
+        emanetTypes: payload.emanetTypes,
+        settings: payload.settings,
+      };
+      await runIdempotentLedgerCommand({
+        uid: user.uid,
+        scopeKey: 'backup_import',
+        prefix: 'backup',
+        deterministicInput: { kind: 'backup_import', payload: importPayload },
+        buildCommand: (clientMutationId) => ({
           kind: 'backup_import',
-          clientMutationId: createClientMutationId('backup'),
-          payload: {
-            customers: payload.customers,
-            emanets: payload.emanets,
-            debts: payload.debts,
-            emanetTypes: payload.emanetTypes,
-            settings: payload.settings,
-          },
-        });
-        if (payload.settings.theme) {
-          setTheme(payload.settings.theme);
-        }
-        return;
-      }
-
-      await importValidatedBackup(user.uid, payload, effectiveConnected);
+          clientMutationId,
+          payload: importPayload,
+        }),
+      });
       if (payload.settings.theme) {
         setTheme(payload.settings.theme);
       }

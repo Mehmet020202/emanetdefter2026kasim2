@@ -24,13 +24,24 @@ export class RtdbTimeoutError extends Error {
   }
 }
 
+const ALLOWED_COLLECTIONS = new Set([
+  'customers',
+  'emanets',
+  'debts',
+  'emanetTypes',
+  'katipMutations',
+  'trash',
+  'settings',
+  'katipLogs',
+  'katipRevoked',
+]);
+
 /**
- * Evaluates the planned leaf-level database.rules.json policy faithfully for Stage 1 tests:
+ * Evaluates the leaf-level database.rules.json policy faithfully for local security & WAL tests:
  * - No shallower .write on users/$uid
- * - Leaf write on customers/$id, emanets/$id, debts/$id requires:
- *   auth != null && auth.uid === $uid && auth.token.katipCoordinator === true
- *   && !root.child('users').child($uid).child('katipRevoked').child($recordId).exists()
- * - katipRevoked / katipLogs / emanetTypes / trash require katipCoordinator === true
+ * - All leaf writes require auth != null && auth.uid === $uid && auth.token.katipCoordinator === true
+ * - customers/$id, emanets/$id, debts/$id, emanetTypes/$id, katipMutations/$sentinelKey also require
+ *   !root.child('users').child($uid).child('katipRevoked').child($id).exists()
  */
 export function evaluatePlannedRtdbWriteRule(params: {
   authToken: string;
@@ -39,6 +50,10 @@ export function evaluatePlannedRtdbWriteRule(params: {
   recordId: string;
   katipRevokedMap: Record<string, boolean>;
 }): { allowed: boolean; reason?: string } {
+  if (!ALLOWED_COLLECTIONS.has(params.collection) || !params.recordId) {
+    return { allowed: false, reason: `Yetkisiz veya geçersiz hedef yolu (${params.collection}/${params.recordId}).` };
+  }
+
   const parts = params.authToken.split('.');
   if (parts.length !== 3) {
     return { allowed: false, reason: 'Geçersiz veya eksik Firebase ID Token.' };
@@ -56,10 +71,6 @@ export function evaluatePlannedRtdbWriteRule(params: {
     return { allowed: false, reason: 'auth.uid !== $uid' };
   }
 
-  if (params.collection === 'settings') {
-    return { allowed: true };
-  }
-
   if (claims.katipCoordinator !== true) {
     return { allowed: false, reason: 'auth.token.katipCoordinator !== true (doğrudan istemci yazımı engellendi)' };
   }
@@ -67,12 +78,14 @@ export function evaluatePlannedRtdbWriteRule(params: {
   if (
     params.collection === 'customers' ||
     params.collection === 'emanets' ||
-    params.collection === 'debts'
+    params.collection === 'debts' ||
+    params.collection === 'emanetTypes' ||
+    params.collection === 'katipMutations'
   ) {
     if (params.katipRevokedMap[params.recordId] === true) {
       return {
         allowed: false,
-        reason: `katipRevoked/${params.recordId} mevcut olduğu için geç kalmış PUT reddedildi`,
+        reason: `katipRevoked/${params.recordId} mevcut olduğu için geç kalmış yazım reddedildi`,
       };
     }
   }
@@ -90,7 +103,7 @@ export interface DelayedPutSimulation {
 
 /**
  * In-memory Firebase RTDB mock adapter with security-rule enforcement and
- * controllable timeout/late-packet/crash injection for Stage 1 verification.
+ * controllable timeout/late-packet/crash injection for verification.
  */
 export class MockRtdbAdapter implements RtdbAdapter {
   private readonly usersData = new Map<
@@ -100,6 +113,9 @@ export class MockRtdbAdapter implements RtdbAdapter {
       emanets: Record<string, EmanetRecord>;
       debts: Record<string, DebtRecord>;
       emanetTypes: Record<string, EmanetType>;
+      trash: Record<string, unknown>;
+      settings: Record<string, unknown>;
+      katipMutations: Record<string, unknown>;
       katipRevoked: Record<string, boolean>;
       katipLogs: Record<string, Record<string, unknown>>;
     }
@@ -121,12 +137,17 @@ export class MockRtdbAdapter implements RtdbAdapter {
     for (const d of snapshot.debts) debts[d.id] = { ...d };
     const emanetTypes: Record<string, EmanetType> = {};
     for (const t of snapshot.emanetTypes) emanetTypes[t.id] = { ...t };
+    const trash: Record<string, unknown> = {};
+    for (const tr of snapshot.trash || []) trash[tr.id] = { ...tr };
 
     this.usersData.set(uid, {
       customers,
       emanets,
       debts,
       emanetTypes,
+      trash,
+      settings: {},
+      katipMutations: {},
       katipRevoked: {},
       katipLogs: {},
     });
@@ -140,6 +161,9 @@ export class MockRtdbAdapter implements RtdbAdapter {
         emanets: {},
         debts: {},
         emanetTypes: {},
+        trash: {},
+        settings: {},
+        katipMutations: {},
         katipRevoked: {},
         katipLogs: {},
       };
@@ -159,6 +183,7 @@ export class MockRtdbAdapter implements RtdbAdapter {
       emanets: Object.values(store.emanets).map((e) => ({ ...e })),
       debts: Object.values(store.debts).map((d) => ({ ...d })),
       emanetTypes: Object.values(store.emanetTypes).map((t) => ({ ...t })),
+      trash: Object.values(store.trash) as LedgerSnapshot['trash'],
     };
   }
 

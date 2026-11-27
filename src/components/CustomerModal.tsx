@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Modal } from './Modal';
 import { useData } from '../contexts/DataContext';
 import { useToast } from '../contexts/ToastContext';
@@ -28,6 +28,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
   const [not, setNot] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -51,6 +52,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current) return;
     setErrorMsg(null);
 
     if (!ad.trim() || !soyad.trim()) {
@@ -58,6 +60,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       return;
     }
 
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       if (editingCustomer) {
@@ -88,6 +91,7 @@ export const CustomerModal: React.FC<CustomerModalProps> = ({
       const msg = err instanceof Error ? err.message : 'Müşteri kaydedilemedi.';
       setErrorMsg(msg);
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };

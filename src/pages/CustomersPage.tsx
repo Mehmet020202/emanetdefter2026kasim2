@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Edit2, Eye, Plus, Search, Trash2, Users } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
@@ -18,6 +18,7 @@ export const CustomersPage: React.FC = () => {
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<Customer | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const deleteLockRef = useRef(false);
 
   const filteredCustomers = useMemo(() => {
     const q = search.trim().toLocaleLowerCase('tr-TR');
@@ -35,7 +36,8 @@ export const CustomersPage: React.FC = () => {
   }, [customers, search]);
 
   const handleConfirmDelete = async () => {
-    if (!deletingCustomer) return;
+    if (!deletingCustomer || deleteLockRef.current) return;
+    deleteLockRef.current = true;
     setDeleting(true);
     try {
       await deleteCustomer(deletingCustomer);
@@ -47,6 +49,7 @@ export const CustomersPage: React.FC = () => {
         err instanceof Error ? err.message : 'Beklenmeyen bir hata oluştu.',
       );
     } finally {
+      deleteLockRef.current = false;
       setDeleting(false);
     }
   };

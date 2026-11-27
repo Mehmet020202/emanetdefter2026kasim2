@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { RotateCcw, Trash2 } from 'lucide-react';
 import { useData } from '../contexts/DataContext';
 import { useToast } from '../contexts/ToastContext';
@@ -33,6 +33,7 @@ export const TrashPage: React.FC = () => {
   const [deletingItem, setDeletingItem] = useState<TrashRecord | null>(null);
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const actionLockRef = useRef(false);
 
   const typeMap = useMemo(() => {
     const m = new Map(archivedTypes.map((t) => [t.id, t]));
@@ -92,7 +93,8 @@ export const TrashPage: React.FC = () => {
   };
 
   const handleRestore = async () => {
-    if (!restoringItem) return;
+    if (!restoringItem || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy(true);
     try {
       const res = await restoreFromTrash(restoringItem);
@@ -109,12 +111,14 @@ export const TrashPage: React.FC = () => {
       toast.error('Geri yükleme hatası', err instanceof Error ? err.message : 'Geri yüklenemedi.');
       setRestoringItem(null);
     } finally {
+      actionLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handlePermanentDelete = async () => {
-    if (!deletingItem) return;
+    if (!deletingItem || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy(true);
     try {
       await permanentlyDeleteFromTrash([deletingItem.id]);
@@ -123,11 +127,14 @@ export const TrashPage: React.FC = () => {
     } catch (err) {
       toast.error('Silme hatası', err instanceof Error ? err.message : 'Kalıcı silme başarısız.');
     } finally {
+      actionLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleEmptyTrash = async () => {
+    if (actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy(true);
     try {
       await emptyTrash();
@@ -136,12 +143,14 @@ export const TrashPage: React.FC = () => {
     } catch (err) {
       toast.error('Hata', err instanceof Error ? err.message : 'Kutu boşaltılamadı.');
     } finally {
+      actionLockRef.current = false;
       setBusy(false);
     }
   };
 
   const handleCleanExpired = async () => {
-    if (expiredIds.length === 0) return;
+    if (expiredIds.length === 0 || actionLockRef.current) return;
+    actionLockRef.current = true;
     setBusy(true);
     try {
       await permanentlyDeleteFromTrash(expiredIds);
@@ -149,6 +158,7 @@ export const TrashPage: React.FC = () => {
     } catch (err) {
       toast.error('Hata', err instanceof Error ? err.message : 'Temizleme başarısız.');
     } finally {
+      actionLockRef.current = false;
       setBusy(false);
     }
   };

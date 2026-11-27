@@ -3,7 +3,58 @@
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
-        ".write": "auth != null && auth.uid === $uid"
+        "customers": {
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true && !root.child('users').child($uid).child('katipRevoked').child($id).exists()",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'ad', 'soyad']) && newData.child('id').val() === $id)"
+          }
+        },
+        "emanets": {
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true && !root.child('users').child($uid).child('katipRevoked').child($id).exists()",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'musteriId', 'turId', 'islemTipi', 'miktar']) && newData.child('id').val() === $id && newData.child('miktar').isNumber() && newData.child('miktar').val() > 0 && (newData.child('islemTipi').val() === 'emanet-birak' || newData.child('islemTipi').val() === 'emanet-al'))"
+          }
+        },
+        "debts": {
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true && !root.child('users').child($uid).child('katipRevoked').child($id).exists()",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'musteriId', 'turId', 'islemTipi', 'miktar']) && newData.child('id').val() === $id && newData.child('miktar').isNumber() && newData.child('miktar').val() > 0 && (newData.child('islemTipi').val() === 'borc-ver' || newData.child('islemTipi').val() === 'borc-ode'))"
+          }
+        },
+        "emanetTypes": {
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true && !root.child('users').child($uid).child('katipRevoked').child($id).exists()",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'isim', 'takipSekli']) && newData.child('id').val() === $id && (newData.child('takipSekli').val() === 'gram' || newData.child('takipSekli').val() === 'adet' || newData.child('takipSekli').val() === 'TL'))"
+          }
+        },
+        "katipMutations": {
+          "$sentinelKey": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true && !root.child('users').child($uid).child('katipRevoked').child($sentinelKey).exists()"
+          }
+        },
+        "trash": {
+          "$id": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true",
+            ".validate": "!newData.exists() || (newData.hasChildren(['id', 'originalId', 'type', 'deletedAt', 'expiresAt']) && newData.child('id').val() === $id && (newData.child('type').val() === 'customer' || newData.child('type').val() === 'emanet' || newData.child('type').val() === 'debt' || newData.child('type').val() === 'emanetType'))"
+          }
+        },
+        "settings": {
+          "$key": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true",
+            ".validate": "!newData.exists() || ($key === 'theme' && (newData.val() === 'light' || newData.val() === 'dark' || newData.val() === 'system')) || ($key === 'autoBackup' && newData.isBoolean()) || ($key === 'backupFrequency' && (newData.val() === 'daily' || newData.val() === 'weekly' || newData.val() === 'monthly')) || ($key === 'lastBackupAt' && newData.isString())"
+          }
+        },
+        "katipLogs": {
+          "$actionId": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true"
+          }
+        },
+        "katipRevoked": {
+          "$key": {
+            ".write": "auth != null && auth.uid === $uid && auth.token.katipCoordinator === true",
+            ".validate": "!newData.exists() || newData.isBoolean()"
+          }
+        }
       }
     }
   }

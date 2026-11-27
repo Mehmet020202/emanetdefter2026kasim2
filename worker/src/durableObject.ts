@@ -1,11 +1,12 @@
 import { KatipCoordinator } from './coordinator';
 import { FirebaseCoordinatorTokenProvider, parseServiceAccountJson } from './firebaseAuth';
-import { parseKatipIntentWithGemini } from './geminiClient';
+import { parseKatipIntentWithGemini, transcribeKatipAudioWithGemini } from './geminiClient';
 import { evaluateKatipIntent } from './katipCore';
 import type { KatipApiResponse, LedgerCommand, LedgerCommandResult } from './ledgerContract';
 import { FirebaseRtdbRestClient } from './rtdbRestClient';
 import {
   answerTelegramCallbackQuery,
+  downloadTelegramFile,
   extractTelegramActor,
   formatStatementForTelegram,
   sendTelegramMessage,
@@ -170,7 +171,7 @@ export class KatipCoordinatorDO {
         const result: LedgerCommandResult = await coordinator.executeLedgerCommand(body.command);
         return jsonResponse(
           result,
-          result.ok ? 200 : result.status === 'barrier_blocked' ? 503 : 400,
+          result.ok ? 200 : result.status === 'barrier_blocked' ? 503 : result.conflict ? 409 : 400,
         );
       }
 
@@ -339,21 +340,67 @@ export class KatipCoordinatorDO {
       fromId: actor.fromId,
       chatId: actor.chatId,
       handler: async () => {
-        if (actor.hasVoiceOrAudio && !actor.text) {
-          const voiceNotice =
-            'Sesli mesajlar için Gemini ses çözümleme entegrasyonu sonraki aşamada etkinleştirilecektir. Şimdilik yazılı komut gönderebilirsiniz.';
-          if (botToken) {
-            await sendTelegramMessage({
+        let text = (actor.text || '').trim();
+        let fromVoice = false;
+
+        if (actor.hasVoiceOrAudio && !text) {
+          if (!botToken || !actor.voiceFileId) {
+            const voiceError =
+              'Sesli mesaj dosyası indirilemedi. Lütfen bot yapılandırmasını kontrol edin veya yazılı komut gönderin.';
+            if (botToken) {
+              await sendTelegramMessage({
+                botToken,
+                baseUrl: tgBaseUrl,
+                chatId: actor.chatId,
+                text: voiceError,
+              });
+            }
+            return voiceError;
+          }
+
+          try {
+            const downloaded = await downloadTelegramFile({
               botToken,
               baseUrl: tgBaseUrl,
-              chatId: actor.chatId,
-              text: voiceNotice,
+              fileId: actor.voiceFileId,
+              fallbackMimeType: actor.voiceMimeType,
             });
+            const transcript = await transcribeKatipAudioWithGemini({
+              apiKey: this.env.GEMINI_API_KEY,
+              baseUrl: this.env.GEMINI_API_BASE_URL,
+              audioBase64: downloaded.audioBase64,
+              mimeType: downloaded.mimeType,
+            });
+            text = transcript.trim();
+            fromVoice = true;
+          } catch (err) {
+            const failMsg = `⚠️ Sesli mesaj çözümlenemedi: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}. Lütfen tekrar deneyin veya yazılı komut gönderin.`;
+            if (botToken) {
+              await sendTelegramMessage({
+                botToken,
+                baseUrl: tgBaseUrl,
+                chatId: actor.chatId,
+                text: failMsg,
+              });
+            }
+            return failMsg;
           }
-          return voiceNotice;
+
+          if (!text) {
+            const emptyVoiceMsg =
+              '⚠️ Ses kaydında anlaşılır bir Türkçe komut algılanamadı. Lütfen tekrar deneyin veya yazılı komut gönderin.';
+            if (botToken) {
+              await sendTelegramMessage({
+                botToken,
+                baseUrl: tgBaseUrl,
+                chatId: actor.chatId,
+                text: emptyVoiceMsg,
+              });
+            }
+            return emptyVoiceMsg;
+          }
         }
 
-        const text = (actor.text || '').trim();
         if (!text) {
           return 'Boş mesaj yoksayıldı.';
         }
@@ -408,13 +455,14 @@ export class KatipCoordinatorDO {
           return evaluated;
         });
 
+        const transcriptBanner = fromVoice ? `🎙️ Algılanan komut: "${text}"\n\n` : '';
         if (botToken) {
           if (preview.kind === 'needs_confirmation' && preview.pendingAction) {
             await sendTelegramMessage({
               botToken,
               baseUrl: tgBaseUrl,
               chatId: actor.chatId,
-              text: preview.message,
+              text: `${transcriptBanner}${preview.message}`,
               inlineKeyboard: [
                 [
                   {
@@ -433,19 +481,19 @@ export class KatipCoordinatorDO {
               botToken,
               baseUrl: tgBaseUrl,
               chatId: actor.chatId,
-              text: formatStatementForTelegram(preview.statementPayload),
+              text: `${transcriptBanner}${formatStatementForTelegram(preview.statementPayload)}`,
             });
           } else {
             await sendTelegramMessage({
               botToken,
               baseUrl: tgBaseUrl,
               chatId: actor.chatId,
-              text: preview.message,
+              text: `${transcriptBanner}${preview.message}`,
             });
           }
         }
 
-        return preview.message;
+        return `${transcriptBanner}${preview.message}`;
       },
     });
   }

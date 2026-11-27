@@ -35,6 +35,34 @@ export function isDuplicateCustomerName(
   });
 }
 
+export function foldTurkish(value: string): string {
+  return value
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'ı')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c');
+}
+
+export function isDuplicateTypeName(
+  emanetTypes: EmanetType[],
+  isim: string,
+  excludeTypeId?: string,
+): boolean {
+  const target = foldTurkish(isim);
+  if (!target) return false;
+  return emanetTypes.some((t) => {
+    if (excludeTypeId && t.id === excludeTypeId) return false;
+    return foldTurkish(t.isim || '') === target;
+  });
+}
+
 export function getNextCustomerSira(customers: Customer[]): number {
   let maxSira = 0;
   for (const c of customers) {

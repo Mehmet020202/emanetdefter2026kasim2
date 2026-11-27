@@ -32,15 +32,23 @@ export type KatipSource = 'web' | 'telegram';
 
 export type KatipIntentType =
   | 'query_customer_balance'
+  | 'query_customer_details'
+  | 'query_customer_search'
   | 'query_customer_transactions'
+  | 'query_customer_report'
   | 'query_date_transactions'
   | 'query_type_balance'
+  | 'query_type_info'
+  | 'query_emanet_report'
   | 'query_debt_report'
+  | 'query_general_balance_report'
   | 'statement_request'
   | 'mutate_emanet'
   | 'mutate_debt'
   | 'mutate_customer_add'
-  | 'mutate_type_add';
+  | 'mutate_customer_update'
+  | 'mutate_type_add'
+  | 'mutate_type_update';
 
 export type DateRangePreset = 'today' | 'this_week' | 'this_month' | 'all' | 'custom';
 
@@ -54,6 +62,7 @@ export interface ParsedKatipIntent {
   intent: KatipIntentType;
   customerQuery?: string;
   typeQuery?: string;
+  categoryFilter?: 'all' | 'emanet' | 'borc';
   emanetIslemTipi?: EmanetIslemTipi;
   borcIslemTipi?: BorcIslemTipi;
   amount?: number;
@@ -62,7 +71,15 @@ export interface ParsedKatipIntent {
   limit?: number;
   newCustomer?: {
     ad: string;
-    soyad: string;
+    soyad?: string;
+    telefon?: string;
+    email?: string;
+    adres?: string;
+    not?: string;
+  };
+  updatedCustomer?: {
+    ad?: string;
+    soyad?: string;
     telefon?: string;
     email?: string;
     adres?: string;
@@ -70,6 +87,13 @@ export interface ParsedKatipIntent {
   };
   newType?: {
     isim: string;
+    takipSekli?: TakipSekli;
+    sembol?: string;
+    renk?: string;
+    aciklama?: string;
+  };
+  updatedType?: {
+    isim?: string;
     takipSekli?: TakipSekli;
     sembol?: string;
     renk?: string;
@@ -128,7 +152,9 @@ export interface PendingActionInput {
     | 'borc-ver'
     | 'borc-ode'
     | 'customer-add'
-    | 'type-add';
+    | 'customer-update'
+    | 'type-add'
+    | 'type-update';
   payload: Record<string, unknown>;
   expiresAt: number;
 }
