@@ -1,11 +1,13 @@
-name = "katip-coordinator"
+name = "katip"
 main = "src/index.ts"
 compatibility_date = "2025-11-01"
+workers_dev = true
 
 [vars]
 FIREBASE_PROJECT_ID = "emanetdefteri"
 FIREBASE_DATABASE_URL = "https://emanetdefteri-default-rtdb.europe-west1.firebasedatabase.app"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Local development origin. Replace with the production frontend origin before deploying.
 ALLOWED_WEB_ORIGINS = "http://localhost:3000"
 
 [[durable_objects.bindings]]

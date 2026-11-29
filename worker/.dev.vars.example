@@ -2,14 +2,21 @@
 # Bu dosyayı kopyalayıp worker/.dev.vars oluşturun ve kendi değerlerinizi girin.
 # DİKKAT: Gerçek sırları asla depoya eklemeyin.
 
+# Firebase Web uygulamasındaki API anahtarı ile aynı değer.
 FIREBASE_PROJECT_ID=emanetdefteri
 FIREBASE_DATABASE_URL=https://emanetdefteri-default-rtdb.europe-west1.firebasedatabase.app
 FIREBASE_WEB_API_KEY=
+# Firebase Console > Project Settings > Service accounts > Generate new private key.
+# JSON içeriği tek satır halinde girilmelidir.
 FIREBASE_SERVICE_ACCOUNT_JSON=
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-3.5-flash-lite
+# Birden fazla origin virgülle ayrılabilir.
 ALLOWED_WEB_ORIGINS=http://localhost:3000
+# Telegram'i etkinleştirmeden önce bu alanlar doldurulur.
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_WEBHOOK_SECRET=
+# İzin verilen Telegram kullanıcı ID'leri virgülle ayrılır.
 ALLOWED_TELEGRAM_USER_IDS=
+# Telegram kullanıcısının eşleneceği gerçek Firebase UID değeri.
 TELEGRAM_FIREBASE_UID=
