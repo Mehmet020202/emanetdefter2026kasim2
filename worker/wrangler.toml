@@ -8,7 +8,7 @@ FIREBASE_PROJECT_ID = "emanetdefteri"
 FIREBASE_DATABASE_URL = "https://emanetdefteri-default-rtdb.europe-west1.firebasedatabase.app"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 # Local development origin. Replace with the production frontend origin before deploying.
-ALLOWED_WEB_ORIGINS = "http://localhost:3000"
+ALLOWED_WEB_ORIGINS = "https://emanetdefteri2027.netlify.app"
 
 [[durable_objects.bindings]]
 name = "KATIP_COORDINATOR"
