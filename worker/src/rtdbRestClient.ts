@@ -82,7 +82,7 @@ export class FirebaseRtdbRestClient implements RtdbAdapter {
     authToken: string,
     signal?: AbortSignal,
   ): Promise<LedgerSnapshot> {
-    const [rawCustomers, rawEmanets, rawDebts, rawTypes, rawTrash] = await Promise.all([
+    const [rawCustomers, rawEmanets, rawDebts, rawTypes, rawTrash, rawSettings] = await Promise.all([
       this.requestJson<Record<string, Record<string, unknown>> | null>(
         'GET',
         `users/${uid}/customers`,
@@ -114,6 +114,13 @@ export class FirebaseRtdbRestClient implements RtdbAdapter {
       this.requestJson<Record<string, Record<string, unknown>> | null>(
         'GET',
         `users/${uid}/trash`,
+        authToken,
+        undefined,
+        signal,
+      ),
+      this.requestJson<Record<string, unknown> | null>(
+        'GET',
+        `users/${uid}/settings`,
         authToken,
         undefined,
         signal,
@@ -195,7 +202,23 @@ export class FirebaseRtdbRestClient implements RtdbAdapter {
       }
     }
 
-    return { customers, emanets, debts, emanetTypes, trash };
+    const settings: LedgerSnapshot['settings'] = {};
+    if (rawSettings && typeof rawSettings === 'object') {
+      if (rawSettings.theme === 'light' || rawSettings.theme === 'dark' || rawSettings.theme === 'system') {
+        settings.theme = rawSettings.theme;
+      }
+      if (typeof rawSettings.autoBackup === 'boolean') settings.autoBackup = rawSettings.autoBackup;
+      if (
+        rawSettings.backupFrequency === 'daily' ||
+        rawSettings.backupFrequency === 'weekly' ||
+        rawSettings.backupFrequency === 'monthly'
+      ) {
+        settings.backupFrequency = rawSettings.backupFrequency;
+      }
+      if (typeof rawSettings.lastBackupAt === 'string') settings.lastBackupAt = rawSettings.lastBackupAt;
+    }
+
+    return { customers, emanets, debts, emanetTypes, trash, settings };
   }
 
   public async getRecord<T = Record<string, unknown>>(

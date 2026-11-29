@@ -71,6 +71,20 @@ export function resolveCustomerMatches(customers: Customer[], query: string): Cu
   );
   if (firstNameExact.length > 0) return firstNameExact;
 
+  // Everyday Turkish often omits apostrophes: "ahmetin", "Ahmet'ten", "Ziya'nın".
+  // Exact name matches above always win, so real names ending with these letters are safe.
+  const withoutSuffix = foldedQuery.replace(
+    /(nin|nten|sinden|sinde|sini|sina|den|ten|dan|tan|nda|nde|nin|in|ya|ye|na|ne|yi|yu)$/,
+    '',
+  );
+  if (withoutSuffix && withoutSuffix !== foldedQuery) {
+    const suffixMatches = customers.filter((c) => {
+      const full = foldTurkishForSearch(`${c.ad || ''} ${c.soyad || ''}`);
+      return full === withoutSuffix || foldTurkishForSearch(c.ad || '') === withoutSuffix;
+    });
+    if (suffixMatches.length > 0) return suffixMatches;
+  }
+
   return customers.filter((c) => {
     const full = foldTurkishForSearch(`${c.ad || ''} ${c.soyad || ''}`);
     return full.includes(foldedQuery);
@@ -82,10 +96,14 @@ const CUSTOMER_CONTEXT_INTENTS: ReadonlySet<ParsedKatipIntent['intent']> = new S
   'query_customer_details',
   'query_customer_transactions',
   'query_customer_report',
+  'query_latest_transaction',
   'statement_request',
   'mutate_customer_update',
+  'mutate_customer_delete',
   'mutate_emanet',
   'mutate_debt',
+  'mutate_transaction_update',
+  'mutate_transaction_delete',
 ]);
 
 /**
@@ -96,7 +114,7 @@ export function applyKatipConversationContext(params: {
   intent: ParsedKatipIntent;
   snapshot: LedgerSnapshot;
   previousActiveCustomerId?: string;
-}): { intent: ParsedKatipIntent; activeCustomerId?: string } {
+}): { intent: ParsedKatipIntent; activeCustomerId?: string; customerCandidateIds?: string[] } {
   const { intent, snapshot } = params;
   const explicitQuery = (intent.customerQuery || '').trim();
 
@@ -104,8 +122,11 @@ export function applyKatipConversationContext(params: {
     const matches = resolveCustomerMatches(snapshot.customers, explicitQuery);
     const activeCustomerId = matches.length === 1 ? matches[0].id : undefined;
     return {
-      intent: activeCustomerId ? { ...intent, customerId: activeCustomerId } : intent,
+      intent: activeCustomerId
+        ? { ...intent, customerId: activeCustomerId }
+        : { ...intent, customerId: undefined },
       activeCustomerId,
+      customerCandidateIds: matches.slice(0, 20).map((customer) => customer.id),
     };
   }
 
@@ -129,16 +150,398 @@ export function applyKatipConversationContext(params: {
 export function resolveTypeMatches(types: EmanetType[], query: string): EmanetType[] {
   const cleanQuery = query.trim();
   if (!cleanQuery) return [];
-  const foldedQuery = foldTurkishForSearch(cleanQuery);
 
-  const exact = types.filter(
-    (t) =>
-      foldTurkishForSearch(t.isim) === foldedQuery ||
-      foldTurkishForSearch(t.sembol) === foldedQuery,
-  );
-  if (exact.length > 0) return exact;
+  const matchByString = (q: string): EmanetType[] => {
+    const foldedQuery = foldTurkishForSearch(q);
+    if (!foldedQuery) return [];
 
-  return types.filter((t) => foldTurkishForSearch(t.isim).includes(foldedQuery));
+    const exact = types.filter(
+      (t) =>
+        foldTurkishForSearch(t.isim) === foldedQuery ||
+        foldTurkishForSearch(t.sembol) === foldedQuery,
+    );
+    if (exact.length > 0) return exact;
+
+    return types.filter((t) => foldTurkishForSearch(t.isim).includes(foldedQuery));
+  };
+
+  const direct = matchByString(cleanQuery);
+  if (direct.length > 0) return direct;
+
+  // Strip accidental leading numbers or unit words (e.g. "25 gram has altın" -> "has altın")
+  const stripped = cleanQuery
+    .replace(/^\s*\d+(?:[.,]\d+)?\s*/i, '')
+    .replace(/\b(gram|gr|kilogram|kg|adet|ad|tane|tl|lira|₺)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripped && stripped !== cleanQuery) {
+    return matchByString(stripped);
+  }
+
+  return [];
+}
+
+/** Picks a single explicit customer mention without trusting model-provided IDs. */
+export function inferCustomerQueryFromMessage(
+  customers: Customer[],
+  userMessage: string,
+): string | undefined {
+  const foldedMessage = foldTurkishForSearch(userMessage);
+  if (!foldedMessage) return undefined;
+
+  const candidates = customers
+    .map((customer) => ({
+      customer,
+      names: [
+        `${customer.ad || ''} ${customer.soyad || ''}`.trim(),
+        (customer.ad || '').trim(),
+      ].filter(Boolean),
+    }))
+    .sort((a, b) => Math.max(...b.names.map((name) => name.length)) - Math.max(...a.names.map((name) => name.length)));
+
+  const matchedIds = new Set<string>();
+  for (const { customer, names } of candidates) {
+    const matched = names.some((name) => {
+      const foldedName = foldTurkishForSearch(name);
+      if (!foldedName) return false;
+      let from = 0;
+      while (from <= foldedMessage.length - foldedName.length) {
+        const index = foldedMessage.indexOf(foldedName, from);
+        if (index < 0) return false;
+        const before = index === 0 ? '' : foldedMessage[index - 1];
+        if (!before || !/[a-z]/.test(before)) return true;
+        from = index + 1;
+      }
+      return false;
+    });
+    if (matched) matchedIds.add(customer.id);
+  }
+
+  if (matchedIds.size !== 1) return undefined;
+  const customer = customers.find((item) => item.id === Array.from(matchedIds)[0]);
+  return customer ? `${customer.ad} ${customer.soyad}`.trim() : undefined;
+}
+
+/** Resolves only names already present in the active application type catalog. */
+export function inferTypeQueryFromMessage(
+  types: EmanetType[],
+  userMessage: string,
+): string | undefined {
+  const foldedMessage = foldTurkishForSearch(userMessage);
+  if (!foldedMessage) return undefined;
+  const matches = types
+    .filter((type) => {
+      const foldedName = foldTurkishForSearch(type.isim);
+      return foldedName.length > 1 && foldedMessage.includes(foldedName);
+    })
+    .sort((a, b) => b.isim.length - a.isim.length);
+  return matches[0]?.isim;
+}
+
+export function normalizeAmountForTrackingUnit(
+  amount: number,
+  amountUnit: ParsedKatipIntent['amountUnit'],
+  takipSekli: EmanetType['takipSekli'],
+): { amount: number } | { error: string } {
+  const positive = toPositiveAmount(amount);
+  if (positive === null) {
+    return { error: 'İşlem miktarı sıfırdan büyük geçerli bir sayı olmalıdır.' };
+  }
+
+  if (takipSekli === 'gram') {
+    if (amountUnit === 'adet' || amountUnit === 'TL') {
+      return { error: 'Gram takip edilen bir tür için miktar gram veya kilogram olmalıdır.' };
+    }
+    return { amount: roundAmount(amountUnit === 'kilogram' ? positive * 1000 : positive) };
+  }
+
+  if (takipSekli === 'adet') {
+    if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'TL') {
+      return { error: 'Adet takip edilen bir tür için miktar adet olmalıdır.' };
+    }
+    return { amount: roundAmount(positive) };
+  }
+
+  if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'adet') {
+    return { error: 'TL takip edilen bir tür için miktar TL olmalıdır.' };
+  }
+  return { amount: roundAmount(positive) };
+}
+
+/**
+ * Deterministic fallback enrichment so clear Turkish numeric amounts or operation
+ * directions in the user's message are never lost if the LLM omits a slot.
+ */
+export function enrichIntentFromUserMessage(
+  intent: ParsedKatipIntent,
+  userMessage?: string,
+): ParsedKatipIntent {
+  const msg = (userMessage || '').trim();
+  if (!msg) return intent;
+
+  const next: ParsedKatipIntent = { ...intent };
+  const folded = foldTurkishForSearch(msg);
+
+  const extractAmount = (): { amount: number; amountUnit?: ParsedKatipIntent['amountUnit'] } | undefined => {
+    const unitMatch = /(?:^|\s)(\d+(?:[.,]\d+)?)\s*(kilogram|kg|gram|gr|g|adet|ad|tane|tl|lira|₺)(?:lik|lu|li)?\b/i.exec(
+      msg,
+    );
+    if (unitMatch) {
+      const val = Number(unitMatch[1].replace(',', '.'));
+      if (Number.isFinite(val) && val > 0) {
+        const unit = foldTurkishForSearch(unitMatch[2]);
+        const amountUnit: ParsedKatipIntent['amountUnit'] =
+          unit === 'kilogram' || unit === 'kg'
+            ? 'kilogram'
+            : unit === 'adet' || unit === 'ad' || unit === 'tane'
+              ? 'adet'
+              : unit === 'tl' || unit === 'lira' || unit === '₺'
+                ? 'TL'
+                : 'gram';
+        return { amount: val, amountUnit };
+      }
+    }
+    const bareMatch = /^\s*(\d+(?:[.,]\d+)?)\s*[.!?]?\s*$/i.exec(msg);
+    if (bareMatch) {
+      const val = Number(bareMatch[1].replace(',', '.'));
+      if (Number.isFinite(val) && val > 0) return { amount: val };
+    }
+    const fractionMatch = /\b(yarim|ceyrek)\s+(kilogram|kg|gram|gr|g)\b/i.exec(msg);
+    if (fractionMatch) {
+      return {
+        amount: foldTurkishForSearch(fractionMatch[1]) === 'yarim' ? 0.5 : 0.25,
+        amountUnit:
+          foldTurkishForSearch(fractionMatch[2]) === 'kilogram' ||
+          foldTurkishForSearch(fractionMatch[2]) === 'kg'
+            ? 'kilogram'
+            : 'gram',
+      };
+    }
+    return undefined;
+  };
+
+  if (next.intent === 'mutate_emanet' || next.intent === 'mutate_debt') {
+    const extracted = extractAmount();
+    if (extracted) {
+      if (next.amount === undefined || next.amount === null) next.amount = extracted.amount;
+      if (!next.amountUnit && extracted.amountUnit) next.amountUnit = extracted.amountUnit;
+    }
+  }
+
+  if (next.intent === 'mutate_transaction_update') {
+    const existingUpdate = next.transactionUpdate ? { ...next.transactionUpdate } : {};
+    const extracted = extractAmount();
+    if (extracted) {
+      if (existingUpdate.amount === undefined || existingUpdate.amount === null) {
+        existingUpdate.amount = extracted.amount;
+      }
+      if (!next.amountUnit && extracted.amountUnit) next.amountUnit = extracted.amountUnit;
+    }
+    next.transactionUpdate = existingUpdate;
+  }
+
+  if (next.intent === 'mutate_emanet' && !next.emanetIslemTipi) {
+    if (/\b(iade|geri al|geri ver(?:dim|di)?|teslim et(?:tim|ti)?|cikis|boz)\b/.test(folded)) {
+      next.emanetIslemTipi = 'emanet-al';
+    } else if (/\b(ekle|ekledim|birak|biraktim|yatir|yatirdim|emanet gir|giris|aldim|aldi|aliyorum)\b/.test(folded)) {
+      next.emanetIslemTipi = 'emanet-birak';
+    }
+  }
+
+  if (next.intent === 'mutate_debt' && !next.borcIslemTipi) {
+    if (/\b(ode|odedim|odedi|oduyor|odemek|odeme|tahsil|kapat)\b/.test(folded)) {
+      next.borcIslemTipi = 'borc-ode';
+    } else if (/\b(ver|verdim|verdi|veriyor|yaz|yazdim|ekle|ekledim|borclandir)\b/.test(folded)) {
+      next.borcIslemTipi = 'borc-ver';
+    }
+  }
+
+  if (!next.dateFilter) {
+    if (/\bgecen hafta\b/.test(folded)) next.dateFilter = { preset: 'last_week' };
+    else if (/\bson 7 gun\b/.test(folded)) next.dateFilter = { preset: 'last_7_days' };
+    else if (/\bgecen ay\b/.test(folded)) next.dateFilter = { preset: 'last_month' };
+    else if (/\bdun\b/.test(folded)) next.dateFilter = { preset: 'yesterday' };
+    else if (/\bbugun\b/.test(folded)) next.dateFilter = { preset: 'today' };
+    else if (/\bbu hafta\b/.test(folded)) next.dateFilter = { preset: 'this_week' };
+    else if (/\bbu ay\b/.test(folded)) next.dateFilter = { preset: 'this_month' };
+  }
+
+  if (
+    next.limit === undefined &&
+    (next.intent === 'query_customer_transactions' || next.intent === 'query_latest_transaction')
+  ) {
+    const limitMatch = /\bson\s+(\d{1,2})\s+islem/i.exec(msg);
+    if (limitMatch) next.limit = Math.max(1, Math.min(100, Number(limitMatch[1])));
+  }
+
+  return next;
+}
+
+/** Conservative fallback for high-frequency Turkish questions when the model is uncertain. */
+export function inferDeterministicKatipIntent(userMessage: string): ParsedKatipIntent | undefined {
+  const folded = foldTurkishForSearch(userMessage)
+    .replace(/[.,!?;:'"`’]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!folded) return undefined;
+
+  if (/^(ac|goster|detaylarini goster|musteri detaylarini ac)$/.test(folded)) {
+    return { intent: 'query_customer_details', openCustomerDetails: folded === 'ac' };
+  }
+  if (/^(onun |o musterinin )?son islemini goster|son \d+ islem(?:ler)?ini goster/.test(folded)) {
+    const limitMatch = /\bson\s+(\d{1,2})\b/.exec(folded);
+    return {
+      intent: 'query_latest_transaction',
+      limit: limitMatch ? Math.max(1, Math.min(100, Number(limitMatch[1]))) : 1,
+    };
+  }
+  if (/biraz daha ayrintili|ayrintili anlat|detaylandir|biraz daha anlat/.test(folded)) {
+    return { intent: 'query_customer_report' };
+  }
+  if (/gecen ay nasil|gecen ay ne kadar|gecen ayin ozeti/.test(folded)) {
+    return { intent: 'query_daily_summary', dateFilter: { preset: 'last_month' } };
+  }
+  if (/^(devam et|devam|ilerle)$/.test(folded)) return { intent: 'clarification_needed' };
+  if (/toplam kac musteri|kac musterim var|musteri sayisi/.test(folded)) {
+    return { intent: 'query_customer_count' };
+  }
+  if (/toplam alacagim|toplam alacak|ne kadar alacagim var/.test(folded)) {
+    return { intent: 'query_receivable_total' };
+  }
+  if (/gecen ay.{0,30}bu ay|bu ay.{0,30}gecen ay/.test(folded)) {
+    return { intent: 'query_period_comparison' };
+  }
+  if (/hangi musteriler.{0,30}emanet|kimlerde.{0,20}emanet|hangilerinde.{0,20}emanet/.test(folded)) {
+    return { intent: 'query_emanet_holders' };
+  }
+  if (/en cok borcu olan|borcu en cok olan/.test(folded)) {
+    const limitMatch = /\b(?:ilk|son)\s+(\d{1,2})/.exec(folded);
+    return {
+      intent: 'query_analytics',
+      analyticsMetric: 'top_debt',
+      limit: limitMatch ? Math.max(1, Math.min(100, Number(limitMatch[1]))) : 10,
+    };
+  }
+  if (/kimlerin.{0,20}borcu|kimin.{0,20}borcu|borclu musteriler|tahsilat bekliyorum/.test(folded)) {
+    return { intent: 'query_debtor_list' };
+  }
+  if (/en son yaptigim islem|en son islemi|son yaptigim islem/.test(folded)) {
+    return { intent: 'query_latest_transaction', limit: 1 };
+  }
+  if (/son islemleri|son islemlerini|islem gecmisi|son hareketleri/.test(folded)) {
+    return { intent: 'query_customer_transactions' };
+  }
+  if (/genel (?:bir )?durum raporu|genel isletme ozeti|genel bakiye raporu/.test(folded)) {
+    return { intent: 'query_general_balance_report' };
+  }
+  if (/bugunku hareketleri ozetle|bugunku islemleri ozetle|bugun kac islem|bugun ne kadar islem/.test(folded)) {
+    return { intent: 'query_daily_summary', dateFilter: { preset: 'today' } };
+  }
+  if (/gecen hafta.{0,30}islem|son 7 gun.{0,30}islem/.test(folded)) {
+    return { intent: 'query_date_transactions' };
+  }
+  if (/bu ay.{0,30}emanet/.test(folded)) {
+    return { intent: 'query_emanet_report', dateFilter: { preset: 'this_month' }, categoryFilter: 'emanet' };
+  }
+  if (/bugun.{0,30}emanet/.test(folded)) {
+    return { intent: 'query_latest_emanet', dateFilter: { preset: 'today' } };
+  }
+  if (/en son.{0,20}emanet aldim|en son kimden emanet/.test(folded)) {
+    return { intent: 'query_latest_emanet' };
+  }
+  if (/musterisini ara|musteriyi bul|musterisi bul/.test(folded)) {
+    return { intent: 'query_customer_search' };
+  }
+  if (/borcu ne|borcunu goster|ne kadar borcu|bana ne borcu|borcu var|ne kadar borclu|ne kadar borca|hesabina bak|hesabina goster/.test(folded)) {
+    return { intent: 'query_customer_balance' };
+  }
+  if (/^(peki |onun )?emaneti(?: var| ne kadar| nedir)?$|emanetini goster|emaneti var|emaneti ne kadar|ne emaneti var|hangi urunlerim bulunuyor/.test(folded)) {
+    return { intent: 'query_customer_balance', categoryFilter: 'emanet' };
+  }
+  if (/musteri bilgileri|musteri detaylari|iletisim bilgileri/.test(folded)) {
+    return { intent: 'query_customer_details' };
+  }
+  return undefined;
+}
+
+/**
+ * Merges a pending clarification draft with the user's follow-up intent.
+ * Allows natural multi-turn answers like "25 gram" or "has altın" after a prompt.
+ */
+export function mergePendingDraftWithIntent(
+  draft: ParsedKatipIntent | undefined,
+  incoming: ParsedKatipIntent,
+  userMessage?: string,
+  snapshot?: LedgerSnapshot,
+): ParsedKatipIntent {
+  if (!draft) return incoming;
+
+  const isBareReply =
+    incoming.intent === 'unknown' ||
+    incoming.intent === 'clarification_needed' ||
+    incoming.intent === draft.intent ||
+    incoming.intent === 'chat_response';
+
+  if (!isBareReply) {
+    return incoming;
+  }
+
+  const incomingCustomerQuery = (incoming.customerQuery || '').trim();
+  if (incomingCustomerQuery) {
+    if (!snapshot) {
+      if (
+        draft.customerQuery &&
+        foldTurkishForSearch(draft.customerQuery) !== foldTurkishForSearch(incomingCustomerQuery)
+      ) {
+        return incoming;
+      }
+    } else {
+      const incomingMatches = resolveCustomerMatches(snapshot.customers, incomingCustomerQuery);
+      const draftMatches = draft.customerId
+        ? snapshot.customers.filter((customer) => customer.id === draft.customerId)
+        : draft.customerQuery
+          ? resolveCustomerMatches(snapshot.customers, draft.customerQuery)
+          : [];
+      if (incomingMatches.length !== 1) return incoming;
+      if (draftMatches.length === 1 && incomingMatches[0].id !== draftMatches[0].id) return incoming;
+      if (
+        draftMatches.length === 0 &&
+        draft.customerQuery &&
+        foldTurkishForSearch(draft.customerQuery) !== foldTurkishForSearch(incomingCustomerQuery)
+      ) {
+        return incoming;
+      }
+    }
+  }
+
+  const merged: ParsedKatipIntent = {
+    ...draft,
+    customerQuery: incoming.customerQuery || draft.customerQuery,
+    customerId: incoming.customerId || draft.customerId,
+    typeQuery: incoming.typeQuery || draft.typeQuery,
+    categoryFilter: incoming.categoryFilter || draft.categoryFilter,
+    emanetIslemTipi: incoming.emanetIslemTipi || draft.emanetIslemTipi,
+    borcIslemTipi: incoming.borcIslemTipi || draft.borcIslemTipi,
+    amount: incoming.amount !== undefined ? incoming.amount : draft.amount,
+    amountUnit: incoming.amountUnit || draft.amountUnit,
+    note: incoming.note || draft.note,
+    dateFilter: incoming.dateFilter || draft.dateFilter,
+    limit: incoming.limit ?? draft.limit,
+    newCustomer: incoming.newCustomer
+      ? { ...draft.newCustomer, ...incoming.newCustomer }
+      : draft.newCustomer,
+    updatedCustomer: incoming.updatedCustomer
+      ? { ...draft.updatedCustomer, ...incoming.updatedCustomer }
+      : draft.updatedCustomer,
+    updatedType: incoming.updatedType
+      ? { ...draft.updatedType, ...incoming.updatedType }
+      : draft.updatedType,
+    transactionUpdate: incoming.transactionUpdate
+      ? { ...draft.transactionUpdate, ...incoming.transactionUpdate }
+      : draft.transactionUpdate,
+  };
+
+  return enrichIntentFromUserMessage(merged, userMessage);
 }
 
 const TURKEY_TIME_ZONE = 'Europe/Istanbul';
@@ -245,6 +648,27 @@ export function resolveDateBounds(
     };
   }
 
+  if (filter.preset === 'yesterday') {
+    const yesterday = new Date(Date.UTC(today.year, today.month - 1, today.day - 1));
+    return {
+      startMs: turkeyLocalTimeToUtc(
+        yesterday.getUTCFullYear(),
+        yesterday.getUTCMonth() + 1,
+        yesterday.getUTCDate(),
+      ),
+      endMs: turkeyLocalTimeToUtc(
+        yesterday.getUTCFullYear(),
+        yesterday.getUTCMonth() + 1,
+        yesterday.getUTCDate(),
+        23,
+        59,
+        59,
+        999,
+      ),
+      label: 'Dün',
+    };
+  }
+
   if (filter.preset === 'this_week') {
     const weekday = new Date(Date.UTC(today.year, today.month - 1, today.day)).getUTCDay();
     const diffToMonday = weekday === 0 ? 6 : weekday - 1;
@@ -260,12 +684,54 @@ export function resolveDateBounds(
     };
   }
 
+  if (filter.preset === 'last_week') {
+    const weekday = new Date(Date.UTC(today.year, today.month - 1, today.day)).getUTCDay();
+    const diffToMonday = weekday === 0 ? 6 : weekday - 1;
+    const monday = new Date(Date.UTC(today.year, today.month - 1, today.day - diffToMonday - 7));
+    const sunday = new Date(Date.UTC(monday.getUTCFullYear(), monday.getUTCMonth(), monday.getUTCDate() + 6));
+    return {
+      startMs: turkeyLocalTimeToUtc(
+        monday.getUTCFullYear(),
+        monday.getUTCMonth() + 1,
+        monday.getUTCDate(),
+      ),
+      endMs: turkeyLocalTimeToUtc(
+        sunday.getUTCFullYear(),
+        sunday.getUTCMonth() + 1,
+        sunday.getUTCDate(),
+        23,
+        59,
+        59,
+        999,
+      ),
+      label: 'Geçen Hafta',
+    };
+  }
+
+  if (filter.preset === 'last_7_days') {
+    const start = new Date(Date.UTC(today.year, today.month - 1, today.day - 6));
+    return {
+      startMs: turkeyLocalTimeToUtc(start.getUTCFullYear(), start.getUTCMonth() + 1, start.getUTCDate()),
+      endMs: turkeyLocalTimeToUtc(today.year, today.month, today.day, 23, 59, 59, 999),
+      label: 'Son 7 Gün',
+    };
+  }
+
   if (filter.preset === 'this_month') {
     const lastDay = new Date(Date.UTC(today.year, today.month, 0)).getUTCDate();
     return {
       startMs: turkeyLocalTimeToUtc(today.year, today.month, 1),
       endMs: turkeyLocalTimeToUtc(today.year, today.month, lastDay, 23, 59, 59, 999),
       label: 'Bu Ay',
+    };
+  }
+
+  if (filter.preset === 'last_month') {
+    const lastDay = new Date(Date.UTC(today.year, today.month - 1, 0)).getUTCDate();
+    return {
+      startMs: turkeyLocalTimeToUtc(today.year, today.month - 1, 1),
+      endMs: turkeyLocalTimeToUtc(today.year, today.month - 1, lastDay, 23, 59, 59, 999),
+      label: 'Geçen Ay',
     };
   }
 
@@ -404,11 +870,45 @@ export function evaluateKatipIntent(params: {
   uid: string;
   source: KatipSource;
   actionId: string;
+  userMessage?: string;
   now?: Date;
 }): KatipPreviewResult {
-  const { intent, snapshot, uid, source, actionId, now = new Date() } = params;
+  const { snapshot, uid, source, actionId, userMessage, now = new Date() } = params;
+  let intent = enrichIntentFromUserMessage(params.intent, userMessage);
+  if (
+    userMessage &&
+    (intent.intent === 'unknown' || intent.intent === 'clarification_needed')
+  ) {
+    const inferred = inferDeterministicKatipIntent(userMessage);
+    if (inferred) intent = enrichIntentFromUserMessage({ ...intent, ...inferred }, userMessage);
+  }
+  if (userMessage && !intent.customerQuery) {
+    const inferredCustomer = inferCustomerQueryFromMessage(snapshot.customers, userMessage);
+    if (inferredCustomer) intent = { ...intent, customerQuery: inferredCustomer };
+  }
+  if (
+    userMessage &&
+    !intent.typeQuery &&
+    (intent.intent === 'mutate_emanet' ||
+      intent.intent === 'mutate_debt' ||
+      intent.intent === 'query_type_balance' ||
+      intent.intent === 'query_type_info')
+  ) {
+    const inferredType = inferTypeQueryFromMessage(snapshot.emanetTypes, userMessage);
+    if (inferredType) intent = { ...intent, typeQuery: inferredType };
+  }
+  const nowMs = now.getTime();
   const typeMap = new Map(snapshot.emanetTypes.map((t) => [t.id, t]));
   const customerMap = new Map(snapshot.customers.map((c) => [c.id, c]));
+
+  if (intent.intent === 'chat_response') {
+    return {
+      kind: 'query_result',
+      message:
+        (intent.assistantReply || '').trim() ||
+        'Merhaba! Ben KÂTİP. Müşteri, emanet, borç, bakiye ve rapor işlemlerinizde size yardımcı olabilirim.',
+    };
+  }
 
   if (!isKatipIntentType(intent.intent) || intent.intent === 'unknown') {
     return {
@@ -427,14 +927,20 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'query_customer_search') {
     const query = (intent.customerQuery || '').trim();
-    const list = query
-      ? snapshot.customers.filter((c) => {
-          const full = foldTurkishForSearch(`${c.ad || ''} ${c.soyad || ''}`);
-          const tel = foldTurkishForSearch(c.telefon || '');
-          const folded = foldTurkishForSearch(query);
-          return full.includes(folded) || (tel && tel.includes(folded));
-        })
-      : snapshot.customers;
+    const list = intent.customerId
+      ? snapshot.customers.filter((customer) => customer.id === intent.customerId)
+      : query
+        ? (() => {
+            const matchedIds = new Set(
+              resolveCustomerMatches(snapshot.customers, query).map((customer) => customer.id),
+            );
+            const folded = foldTurkishForSearch(query);
+            return snapshot.customers.filter((customer) => {
+              const phone = foldTurkishForSearch(customer.telefon || '');
+              return matchedIds.has(customer.id) || (phone && phone.includes(folded));
+            });
+          })()
+        : snapshot.customers;
 
     if (list.length === 0) {
       return {
@@ -455,6 +961,212 @@ export function evaluateKatipIntent(params: {
       kind: 'query_result',
       message: `${query ? `"${query}" Arama Sonuçları` : 'Kayıtlı Müşteriler'} (${list.length} müşteri):\n${lines.join('\n')}`,
       details: { count: list.length, customers: slice },
+    };
+  }
+
+  if (intent.intent === 'query_customer_count') {
+    return {
+      kind: 'query_result',
+      message: `Toplam ${snapshot.customers.length} müşteriniz bulunuyor.`,
+      details: { count: snapshot.customers.length },
+    };
+  }
+
+  if (intent.intent === 'query_receivable_total') {
+    const totals = calculateGenelBorcToplami(snapshot.debts);
+    const lines = snapshot.emanetTypes
+      .map((type) => ({ type, amount: totals[type.id] ?? 0 }))
+      .filter(({ amount }) => amount > 0)
+      .map(({ type, amount }) => `• ${type.isim}: ${formatMiktarWithBirim(amount, type.takipSekli)}`);
+    return {
+      kind: 'query_result',
+      message:
+        lines.length > 0
+          ? `Toplam alacağınız tür bazında:\n${lines.join('\n')}`
+          : 'Şu anda tahsil edilecek bir alacağınız bulunmuyor.',
+      details: { totalsByType: totals },
+    };
+  }
+
+  if (intent.intent === 'query_latest_transaction') {
+    let filterTypeIds: Set<string> | null = null;
+    if (intent.typeQuery) {
+      const matched = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matched.length === 0) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.typeQuery}" adlı bir emanet/borç türü bulunamadı.`,
+        };
+      }
+      filterTypeIds = new Set(matched.map((type) => type.id));
+    }
+    const bounds = resolveDateBounds(intent.dateFilter, now);
+    const categoryFilter = intent.categoryFilter ?? 'all';
+    const rows: CustomerStatementRow[] = [];
+    if (categoryFilter === 'all' || categoryFilter === 'emanet') {
+      for (const record of snapshot.emanets) {
+        if (intent.customerId && record.musteriId !== intent.customerId) continue;
+        if (filterTypeIds && !filterTypeIds.has(record.turId)) continue;
+        if (!isWithinDateBounds(record.tarih, bounds)) continue;
+        const customer = customerMap.get(record.musteriId);
+        const type = typeMap.get(record.turId);
+        rows.push({
+          id: record.id,
+          tarih: record.tarih,
+          kategori: 'emanet',
+          islemTipi: record.islemTipi,
+          turId: record.turId,
+          turIsmi: type?.isim || 'Bilinmeyen Tür',
+          takipSekli: normalizeTakipSekli(type?.takipSekli),
+          miktar: record.miktar,
+          aciklama: customer ? `${customer.ad} ${customer.soyad}` : 'Bilinmeyen müşteri',
+        });
+      }
+    }
+    if (categoryFilter === 'all' || categoryFilter === 'borc') {
+      for (const record of snapshot.debts) {
+        if (intent.customerId && record.musteriId !== intent.customerId) continue;
+        if (filterTypeIds && !filterTypeIds.has(record.turId)) continue;
+        if (!isWithinDateBounds(record.tarih, bounds)) continue;
+        const customer = customerMap.get(record.musteriId);
+        const type = typeMap.get(record.turId);
+        rows.push({
+          id: record.id,
+          tarih: record.tarih,
+          kategori: 'borc',
+          islemTipi: record.islemTipi,
+          turId: record.turId,
+          turIsmi: type?.isim || 'Bilinmeyen Tür',
+          takipSekli: normalizeTakipSekli(type?.takipSekli),
+          miktar: record.miktar,
+          aciklama: customer ? `${customer.ad} ${customer.soyad}` : 'Bilinmeyen müşteri',
+        });
+      }
+    }
+    rows.sort((a, b) => (parseSafeDate(b.tarih)?.getTime() ?? 0) - (parseSafeDate(a.tarih)?.getTime() ?? 0));
+    const slice = rows.slice(0, intent.limit ?? 1);
+    if (slice.length === 0) {
+      return {
+        kind: 'query_result',
+        message: intent.customerId ? 'Bu müşteri için kayıtlı işlem bulunamadı.' : 'Kayıtlı işlem bulunamadı.',
+        details: { count: 0, rows: [] },
+      };
+    }
+    const customer = intent.customerId ? customerMap.get(intent.customerId) : undefined;
+    const title = customer ? `${customer.ad} ${customer.soyad} Son İşlemi` : 'En Son Yapılan İşlem';
+    const lines = slice.map(
+      (row) =>
+        `• ${formatDate(row.tarih)} | ${row.aciklama} | ${formatActionLabel(row.islemTipi)}: ${formatMiktarWithBirim(row.miktar, row.takipSekli)} ${row.turIsmi}`,
+    );
+    return {
+      kind: 'query_result',
+      message: `${title}:\n${lines.join('\n')}`,
+      details: { count: rows.length, rows: slice },
+    };
+  }
+
+  if (intent.intent === 'query_emanet_holders') {
+    let filterTypeIds: Set<string> | null = null;
+    if (intent.typeQuery) {
+      const matched = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matched.length === 0) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.typeQuery}" adlı bir emanet/altın türü bulunamadı.`,
+        };
+      }
+      filterTypeIds = new Set(matched.map((type) => type.id));
+    }
+    const holders: Array<{ customer: Customer; amounts: Array<{ turId: string; amount: number }> }> = [];
+    for (const customer of snapshot.customers) {
+      const balance = calculateMusteriBakiye(snapshot.emanets, snapshot.debts, customer.id);
+      const amounts = Object.entries(balance.emanet)
+        .filter(([turId, amount]) => amount > 0 && (!filterTypeIds || filterTypeIds.has(turId)))
+        .map(([turId, amount]) => ({ turId, amount }));
+      if (amounts.length > 0) holders.push({ customer, amounts });
+    }
+    if (holders.length === 0) {
+      return {
+        kind: 'query_result',
+        message: 'Şu anda emanet bakiyesi olan müşteri bulunmuyor.',
+        details: { count: 0, holders: [] },
+      };
+    }
+    const slice = holders.slice(0, intent.limit ?? 25);
+    const lines = slice.map(({ customer, amounts }) => {
+      const parts = amounts.map(({ turId, amount }) => {
+        const type = typeMap.get(turId);
+        return `${type?.isim || 'Bilinmeyen Tür'}: ${formatMiktarWithBirim(amount, type?.takipSekli)}`;
+      });
+      return `• ${customer.ad} ${customer.soyad}: ${parts.join(' | ')}`;
+    });
+    return {
+      kind: 'query_result',
+      message: `Emaneti Bulunan Müşteriler (${holders.length} müşteri):\n${lines.join('\n')}`,
+      details: { count: holders.length, holders: slice },
+    };
+  }
+
+  if (intent.intent === 'query_period_comparison') {
+    const summarize = (preset: 'this_month' | 'last_month') => {
+      const bounds = resolveDateBounds({ preset }, now);
+      const inflow: Record<string, number> = {};
+      const returns: Record<string, number> = {};
+      const debtGiven: Record<string, number> = {};
+      const debtPaid: Record<string, number> = {};
+      let count = 0;
+      for (const record of snapshot.emanets) {
+        if (!isWithinDateBounds(record.tarih, bounds)) continue;
+        const amount = toPositiveAmount(record.miktar);
+        if (amount === null) continue;
+        const target = record.islemTipi === 'emanet-birak' ? inflow : returns;
+        target[record.turId] = roundAmount((target[record.turId] || 0) + amount);
+        count += 1;
+      }
+      for (const record of snapshot.debts) {
+        if (!isWithinDateBounds(record.tarih, bounds)) continue;
+        const amount = toPositiveAmount(record.miktar);
+        if (amount === null) continue;
+        const target = record.islemTipi === 'borc-ver' ? debtGiven : debtPaid;
+        target[record.turId] = roundAmount((target[record.turId] || 0) + amount);
+        count += 1;
+      }
+      return { count, inflow, returns, debtGiven, debtPaid };
+    };
+    const previous = summarize('last_month');
+    const current = summarize('this_month');
+    const turIds = Array.from(
+      new Set([
+        ...Object.keys(previous.inflow),
+        ...Object.keys(previous.returns),
+        ...Object.keys(previous.debtGiven),
+        ...Object.keys(previous.debtPaid),
+        ...Object.keys(current.inflow),
+        ...Object.keys(current.returns),
+        ...Object.keys(current.debtGiven),
+        ...Object.keys(current.debtPaid),
+      ]),
+    );
+    const lines = turIds.map((turId) => {
+      const type = typeMap.get(turId);
+      const unit = type?.takipSekli;
+      const name = type?.isim || 'Bilinmeyen Tür';
+      return [
+        `• ${name}:`,
+        `  Emanet giriş: ${formatMiktarWithBirim(previous.inflow[turId] || 0, unit)} → ${formatMiktarWithBirim(current.inflow[turId] || 0, unit)}`,
+        `  Emanet iade: ${formatMiktarWithBirim(previous.returns[turId] || 0, unit)} → ${formatMiktarWithBirim(current.returns[turId] || 0, unit)}`,
+        `  Borç verilen: ${formatMiktarWithBirim(previous.debtGiven[turId] || 0, unit)} → ${formatMiktarWithBirim(current.debtGiven[turId] || 0, unit)}`,
+        `  Borç ödenen: ${formatMiktarWithBirim(previous.debtPaid[turId] || 0, unit)} → ${formatMiktarWithBirim(current.debtPaid[turId] || 0, unit)}`,
+      ].join('\n');
+    });
+    return {
+      kind: 'query_result',
+      message: [
+        `Geçen Ay / Bu Ay Karşılaştırması:`,
+        `• İşlem sayısı: ${previous.count} → ${current.count}`,
+        ...(lines.length > 0 ? lines : ['• Karşılaştırılacak emanet/borç hareketi bulunamadı.']),
+      ].join('\n'),
+      details: { previousMonth: previous, currentMonth: current },
     };
   }
 
@@ -616,6 +1328,18 @@ export function evaluateKatipIntent(params: {
       };
     }
 
+    const debtorUnits = new Set(
+      debtors.flatMap(({ debtsByType }) =>
+        debtsByType.map(({ turId }) => normalizeTakipSekli(typeMap.get(turId)?.takipSekli)),
+      ),
+    );
+    if (debtorUnits.size === 1) {
+      debtors.sort(
+        (a, b) =>
+          b.debtsByType.reduce((sum, item) => sum + item.amount, 0) -
+          a.debtsByType.reduce((sum, item) => sum + item.amount, 0),
+      );
+    }
     const slice = debtors.slice(0, intent.limit ?? 25);
     const lines = slice.map(({ customer, debtsByType }) => {
       const amounts = debtsByType.map(({ turId, amount }) => {
@@ -644,10 +1368,13 @@ export function evaluateKatipIntent(params: {
       filterTypeIds = new Set(matched.map((t) => t.id));
     }
 
+    const bounds = resolveDateBounds(intent.dateFilter, now);
     const latest = snapshot.emanets
       .filter(
         (e) =>
-          e.islemTipi === 'emanet-birak' && (!filterTypeIds || filterTypeIds.has(e.turId)),
+          e.islemTipi === 'emanet-birak' &&
+          (!filterTypeIds || filterTypeIds.has(e.turId)) &&
+          isWithinDateBounds(e.tarih, bounds),
       )
       .sort(
         (a, b) => (parseSafeDate(b.tarih)?.getTime() ?? 0) - (parseSafeDate(a.tarih)?.getTime() ?? 0),
@@ -897,13 +1624,15 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'mutate_customer_delete') {
     const query = (intent.customerQuery || '').trim();
-    if (!query) {
+    if (!query && !intent.customerId) {
       return {
         kind: 'clarification_needed',
         message: 'Hangi müşteriyi silmek istiyorsunuz? Müşteri adını belirtin.',
       };
     }
-    const matches = resolveCustomerMatches(snapshot.customers, query);
+    const matches = intent.customerId
+      ? snapshot.customers.filter((customer) => customer.id === intent.customerId)
+      : resolveCustomerMatches(snapshot.customers, query);
     if (matches.length === 0) {
       return {
         kind: 'validation_error',
@@ -1006,13 +1735,15 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'mutate_transaction_delete') {
     const custQuery = (intent.customerQuery || '').trim();
-    if (!custQuery) {
+    if (!custQuery && !intent.customerId) {
       return {
         kind: 'clarification_needed',
         message: 'Hangi müşterinin emanet veya borç kaydını silmek istiyorsunuz? Müşteri adını belirtin.',
       };
     }
-    const matches = resolveCustomerMatches(snapshot.customers, custQuery);
+    const matches = intent.customerId
+      ? snapshot.customers.filter((customer) => customer.id === intent.customerId)
+      : resolveCustomerMatches(snapshot.customers, custQuery);
     if (matches.length === 0) {
       return {
         kind: 'validation_error',
@@ -1042,7 +1773,7 @@ export function evaluateKatipIntent(params: {
             .filter((e) => e.musteriId === customer.id)
             .filter((e) => (!targetTypeId ? true : e.turId === targetTypeId))
             .filter((e) => (intent.amount ? Math.abs(e.miktar - intent.amount) < 0.0001 : true))
-            .map((e) => ({ kind: 'emanet' as const, record: e, ts: parseSafeDate(e.tarih || e.createdAt).getTime() }));
+            .map((e) => ({ kind: 'emanet' as const, record: e, ts: parseSafeDate(e.tarih || e.createdAt)?.getTime() ?? 0 }));
     const candidateDebts =
       cat === 'emanet'
         ? []
@@ -1050,7 +1781,7 @@ export function evaluateKatipIntent(params: {
             .filter((d) => d.musteriId === customer.id)
             .filter((d) => (!targetTypeId ? true : d.turId === targetTypeId))
             .filter((d) => (intent.amount ? Math.abs(d.miktar - intent.amount) < 0.0001 : true))
-            .map((d) => ({ kind: 'borc' as const, record: d, ts: parseSafeDate(d.tarih || d.createdAt).getTime() }));
+            .map((d) => ({ kind: 'borc' as const, record: d, ts: parseSafeDate(d.tarih || d.createdAt)?.getTime() ?? 0 }));
 
     const allCandidates = [...candidateEmanets, ...candidateDebts].sort((a, b) => b.ts - a.ts);
     if (allCandidates.length === 0) {
@@ -1091,7 +1822,7 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'query_trash') {
     const trashList = [...(snapshot.trash || [])].sort(
-      (a, b) => parseSafeDate(b.deletedAt).getTime() - parseSafeDate(a.deletedAt).getTime(),
+      (a, b) => (parseSafeDate(b.deletedAt)?.getTime() ?? 0) - (parseSafeDate(a.deletedAt)?.getTime() ?? 0),
     );
     if (trashList.length === 0) {
       return {
@@ -1122,7 +1853,7 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'mutate_trash_restore') {
     const trashList = [...(snapshot.trash || [])].sort(
-      (a, b) => parseSafeDate(b.deletedAt).getTime() - parseSafeDate(a.deletedAt).getTime(),
+      (a, b) => (parseSafeDate(b.deletedAt)?.getTime() ?? 0) - (parseSafeDate(a.deletedAt)?.getTime() ?? 0),
     );
     if (trashList.length === 0) {
       return {
@@ -1206,19 +1937,24 @@ export function evaluateKatipIntent(params: {
 
   if (intent.intent === 'mutate_settings_update') {
     const s = intent.settingsUpdate;
-    const settingsPayload: Record<string, string> = {};
-    if (s?.firmaAdi) settingsPayload.firmaAdi = s.firmaAdi;
-    if (s?.yetkili) settingsPayload.yetkili = s.yetkili;
-    if (s?.telefon) settingsPayload.telefon = s.telefon;
-    if (s?.adres) settingsPayload.adres = s.adres;
+    const settingsPayload: NonNullable<ParsedKatipIntent['settingsUpdate']> = {};
+    if (s?.theme) settingsPayload.theme = s.theme;
+    if (typeof s?.autoBackup === 'boolean') settingsPayload.autoBackup = s.autoBackup;
+    if (s?.backupFrequency) settingsPayload.backupFrequency = s.backupFrequency;
     if (Object.keys(settingsPayload).length === 0) {
       return {
         kind: 'clarification_needed',
-        message: 'Hangi ayarı güncellemek istiyorsunuz? (Örn. firma adı, yetkili adı, telefon veya adres belirtin.)',
+        message:
+          'Hangi ayarı güncellemek istiyorsunuz? Tema (açık/koyu/sistem), otomatik yedekleme veya yedekleme sıklığı belirtebilirsiniz.',
       };
     }
-    const summary = `İşletme ayarlarını güncelle: ${Object.entries(settingsPayload)
-      .map(([k, v]) => `${k}="${v}"`)
+    const labels: Record<string, string> = {
+      theme: 'Tema',
+      autoBackup: 'Otomatik yedekleme',
+      backupFrequency: 'Yedekleme sıklığı',
+    };
+    const summary = `Ayarları güncelle: ${Object.entries(settingsPayload)
+      .map(([key, value]) => `${labels[key]}=${String(value)}`)
       .join(', ')}`;
     return {
       kind: 'needs_confirmation',
@@ -1241,6 +1977,406 @@ export function evaluateKatipIntent(params: {
         },
         expiresAt: nowMs + 10 * 60 * 1000,
       },
+    };
+  }
+  
+  if (intent.intent === 'query_settings') {
+    const settings = snapshot.settings || {};
+    const themeLabel =
+      settings.theme === 'dark' ? 'Koyu' : settings.theme === 'system' ? 'Sistem' : 'Açık';
+    const backupLabel = settings.autoBackup ? 'Açık' : 'Kapalı';
+    const frequencyLabel =
+      settings.backupFrequency === 'daily'
+        ? 'Günlük'
+        : settings.backupFrequency === 'monthly'
+          ? 'Aylık'
+          : 'Haftalık';
+    return {
+      kind: 'query_result',
+      message: `Mevcut ayarlar:\n• Tema: ${themeLabel}\n• Otomatik yedekleme: ${backupLabel}\n• Yedekleme sıklığı: ${frequencyLabel}${settings.lastBackupAt ? `\n• Son yedekleme: ${settings.lastBackupAt}` : ''}`,
+      details: { settings },
+    };
+  }
+
+  if (intent.intent === 'mutate_trash_delete_permanent') {
+    const trashList = [...(snapshot.trash || [])].sort(
+      (a, b) => (parseSafeDate(b.deletedAt)?.getTime() ?? 0) - (parseSafeDate(a.deletedAt)?.getTime() ?? 0),
+    );
+    if (trashList.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: 'Çöp kutusu boş olduğu için kalıcı olarak silinecek kayıt yok.',
+      };
+    }
+    const q = (intent.trashQuery || intent.customerQuery || intent.typeQuery || '').trim();
+    if (!q) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Çöp kutusundan hangi kaydı kalıcı olarak silmek istiyorsunuz? (İsim veya kayıt ID belirtin.)',
+      };
+    }
+    const foldedQ = foldTurkishForSearch(q);
+    const matched = trashList.filter((item) => {
+      if (foldTurkishForSearch(item.id).includes(foldedQ)) return true;
+      return foldTurkishForSearch(JSON.stringify(item.data || {})).includes(foldedQ);
+    });
+    if (matched.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `Çöp kutusunda "${q}" ile eşleşen bir kayıt bulunamadı.`,
+      };
+    }
+    const target = matched[0];
+    const summary = `Çöp kutusundan kalıcı silme: ${target.type} (${target.id})`;
+    return {
+      kind: 'needs_confirmation',
+      message: `⚠️ ${summary}\nBu işlem geri alınamaz. Onaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: '__system__',
+        targetCollection: 'trash',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'trash_delete_permanent',
+            clientMutationId: actionId,
+            trashIds: [target.id],
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'mutate_transaction_update') {
+    let customer: Customer | undefined;
+    if (intent.customerId) {
+      customer = customerMap.get(intent.customerId);
+    }
+    if (!customer && intent.customerQuery) {
+      const matches = resolveCustomerMatches(snapshot.customers, intent.customerQuery);
+      if (matches.length === 0) {
+        return {
+          kind: 'validation_error',
+          message: `"${intent.customerQuery}" adına uyan kayıtlı müşteri bulunamadı.`,
+        };
+      }
+      if (matches.length > 1) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.customerQuery}" için birden fazla müşteri bulundu (${matches.slice(0, 5).map((c) => `${c.ad} ${c.soyad}`).join(', ')}). Tam adıyla belirtin.`,
+        };
+      }
+      customer = matches[0];
+    }
+    if (!customer) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Hangi müşterinin emanet veya borç kaydını güncellemek istiyorsunuz?',
+      };
+    }
+
+    const cat = intent.categoryFilter ?? 'all';
+    const candidateEmanets =
+      cat === 'borc'
+        ? []
+        : snapshot.emanets
+            .filter((e) => e.musteriId === customer!.id)
+            .map((e) => ({ kind: 'emanet' as const, record: e, ts: parseSafeDate(e.tarih || e.createdAt)?.getTime() ?? 0 }));
+    const candidateDebts =
+      cat === 'emanet'
+        ? []
+        : snapshot.debts
+            .filter((d) => d.musteriId === customer!.id)
+            .map((d) => ({ kind: 'borc' as const, record: d, ts: parseSafeDate(d.tarih || d.createdAt)?.getTime() ?? 0 }));
+
+    const allCandidates = [...candidateEmanets, ...candidateDebts].sort((a, b) => b.ts - a.ts);
+    if (allCandidates.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `${customer.ad} ${customer.soyad} için güncellenecek emanet veya borç kaydı bulunamadı.`,
+      };
+    }
+
+    const chosen = allCandidates[0];
+    const upd = intent.transactionUpdate || {};
+    const nextAmountRaw = upd.amount ?? intent.amount;
+    const requestedAmount =
+      nextAmountRaw !== undefined ? toPositiveAmount(nextAmountRaw) : chosen.record.miktar;
+    if (requestedAmount === null) {
+      return {
+        kind: 'validation_error',
+        message: 'Güncellenecek miktar sıfırdan büyük geçerli bir sayı olmalıdır.',
+      };
+    }
+
+    let nextTurId = chosen.record.turId;
+    if (upd.typeQuery) {
+      const matchedTypes = resolveTypeMatches(snapshot.emanetTypes, upd.typeQuery);
+      if (matchedTypes.length !== 1) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${upd.typeQuery}" türü netleştirilemedi. Lütfen tam tür adını belirtin.`,
+        };
+      }
+      nextTurId = matchedTypes[0].id;
+    }
+
+    const nextNote = upd.note ?? intent.note ?? chosen.record.aciklama ?? '';
+    const nextTur = typeMap.get(nextTurId);
+    const normalizedAmount = normalizeAmountForTrackingUnit(
+      requestedAmount,
+      intent.amountUnit,
+      normalizeTakipSekli(nextTur?.takipSekli),
+    );
+    if ('error' in normalizedAmount) {
+      return { kind: 'validation_error', message: normalizedAmount.error };
+    }
+    const nextAmount = normalizedAmount.amount;
+    if (
+      nextAmount === chosen.record.miktar &&
+      nextTurId === chosen.record.turId &&
+      nextNote === (chosen.record.aciklama ?? '')
+    ) {
+      return {
+        kind: 'clarification_needed',
+        message: `${customer.ad} ${customer.soyad} son işleminde neyi değiştirmek istiyorsunuz? (Örn. yeni miktar veya açıklama belirtin.)`,
+      };
+    }
+    const unitText = formatMiktarWithBirim(nextAmount, nextTur?.takipSekli ?? 'gram');
+    const summary = `İşlem güncelleme: ${customer.ad} ${customer.soyad} · Yeni değer: ${unitText} ${nextTur?.isim ?? nextTurId}${nextNote ? ` · Not: ${nextNote}` : ''}`;
+
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: customer.id,
+        targetCollection: chosen.kind === 'emanet' ? 'emanets' : 'debts',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command:
+            chosen.kind === 'emanet'
+              ? {
+                  kind: 'emanet_save',
+                  clientMutationId: actionId,
+                  mode: 'update',
+                  record: {
+                    id: chosen.record.id,
+                    musteriId: chosen.record.musteriId,
+                    turId: nextTurId,
+                    islemTipi: chosen.record.islemTipi,
+                    miktar: nextAmount,
+                    aciklama: nextNote,
+                    tarih: chosen.record.tarih,
+                    createdAt: chosen.record.createdAt,
+                  },
+                }
+              : {
+                  kind: 'debt_save',
+                  clientMutationId: actionId,
+                  mode: 'update',
+                  record: {
+                    id: chosen.record.id,
+                    musteriId: chosen.record.musteriId,
+                    turId: nextTurId,
+                    islemTipi: chosen.record.islemTipi,
+                    miktar: nextAmount,
+                    aciklama: nextNote,
+                    tarih: chosen.record.tarih,
+                    createdAt: chosen.record.createdAt,
+                  },
+                },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'query_analytics') {
+    const metric = intent.analyticsMetric ?? 'overview';
+    const limit = intent.limit ?? 5;
+
+    let filterTypeIds: Set<string> | null = null;
+    if (intent.typeQuery) {
+      const matched = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matched.length === 0) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.typeQuery}" adlı bir emanet/borç türü bulunamadı.`,
+        };
+      }
+      filterTypeIds = new Set(matched.map((t) => t.id));
+    }
+
+    if (metric === 'missing_contact') {
+      const missing = snapshot.customers.filter((c) => !(c.telefon || '').trim());
+      if (missing.length === 0) {
+        return {
+          kind: 'query_result',
+          message: 'Tüm kayıtlı müşterilerin telefon numarası mevcut.',
+        };
+      }
+      const lines = missing.slice(0, intent.limit ?? 20).map((c) => `• ${c.ad} ${c.soyad}`);
+      return {
+        kind: 'query_result',
+        message: `Telefon numarası eksik müşteriler (${missing.length} kişi):\n${lines.join('\n')}`,
+      };
+    }
+
+    if (metric === 'inactive_customers') {
+      const activeIds = new Set<string>([
+        ...snapshot.emanets.map((e) => e.musteriId),
+        ...snapshot.debts.map((d) => d.musteriId),
+      ]);
+      const inactive = snapshot.customers.filter((c) => !activeIds.has(c.id));
+      if (inactive.length === 0) {
+        return {
+          kind: 'query_result',
+          message: 'Tüm müşterilerin en az bir emanet veya borç hareketi bulunuyor.',
+        };
+      }
+      const lines = inactive.slice(0, intent.limit ?? 20).map((c) => `• ${c.ad} ${c.soyad}`);
+      return {
+        kind: 'query_result',
+        message: `Hiç işlemi olmayan müşteriler (${inactive.length} kişi):\n${lines.join('\n')}`,
+      };
+    }
+
+    if (metric === 'compare_customers') {
+      const c1List = intent.customerQuery
+        ? resolveCustomerMatches(snapshot.customers, intent.customerQuery)
+        : [];
+      const c2List = intent.secondaryCustomerQuery
+        ? resolveCustomerMatches(snapshot.customers, intent.secondaryCustomerQuery)
+        : [];
+      if (c1List.length !== 1 || c2List.length !== 1) {
+        return {
+          kind: 'clarification_needed',
+          message: 'Karşılaştırmak için iki müşterinin adını net belirtin (ör. "Ahmet ile Mehmet\'i karşılaştır").',
+        };
+      }
+      const formatCustomerSummary = (c: Customer) => {
+        const b = calculateMusteriBakiye(snapshot.emanets, snapshot.debts, c.id);
+        const turIds = Array.from(new Set([...Object.keys(b.emanet), ...Object.keys(b.borc)]));
+        const parts = turIds
+          .map((tid) => {
+            const t = typeMap.get(tid);
+            const e = b.emanet[tid] ?? 0;
+            const d = b.borc[tid] ?? 0;
+            if (e === 0 && d === 0) return null;
+            return `${t?.isim || 'Tür'}: Emanet ${formatMiktarWithBirim(e, t?.takipSekli)}, Borç ${formatMiktarWithBirim(d, t?.takipSekli)}`;
+          })
+          .filter(Boolean);
+        return `• ${c.ad} ${c.soyad}: ${parts.length > 0 ? parts.join(' | ') : 'Aktif bakiye yok (Dengede)'}`;
+      };
+      return {
+        kind: 'query_result',
+        message: `Müşteri Karşılaştırması:\n${formatCustomerSummary(c1List[0])}\n${formatCustomerSummary(c2List[0])}`,
+      };
+    }
+
+    if (metric === 'top_emanet' || metric === 'top_debt' || metric === 'top_net') {
+      const groups = new Map<
+        string,
+        Array<{ customer: Customer; total: number; detail: string }>
+      >();
+      for (const customer of snapshot.customers) {
+        const balance = calculateMusteriBakiye(snapshot.emanets, snapshot.debts, customer.id);
+        const map = metric === 'top_emanet' ? balance.emanet : metric === 'top_debt' ? balance.borc : balance.net;
+        const totalsByUnit = new Map<string, number>();
+        const detailsByUnit = new Map<string, string[]>();
+        for (const [turId, value] of Object.entries(map)) {
+          if (filterTypeIds && !filterTypeIds.has(turId)) continue;
+          const absOrPos = metric === 'top_net' ? Math.abs(value) : value;
+          if (absOrPos <= 0) continue;
+          const type = typeMap.get(turId);
+          const unit = normalizeTakipSekli(type?.takipSekli);
+          totalsByUnit.set(unit, roundAmount((totalsByUnit.get(unit) || 0) + absOrPos));
+          const details = detailsByUnit.get(unit) || [];
+          details.push(
+            `${type?.isim || 'Tür'}: ${
+              metric === 'top_net' ? formatNetBakiye(value, type) : formatMiktarWithBirim(value, type?.takipSekli)
+            }`,
+          );
+          detailsByUnit.set(unit, details);
+        }
+        for (const [unit, total] of totalsByUnit) {
+          if (total <= 0) continue;
+          const group = groups.get(unit) || [];
+          group.push({ customer, total, detail: (detailsByUnit.get(unit) || []).join(', ') });
+          groups.set(unit, group);
+        }
+      }
+      if (groups.size === 0) {
+        return {
+          kind: 'query_result',
+          message: 'Bu kritere uyan aktif bakiye bulunamadı.',
+        };
+      }
+      const title =
+        metric === 'top_emanet'
+          ? 'En Çok Emaneti Olan Müşteriler'
+          : metric === 'top_debt'
+            ? 'En Çok Borcu Olan Müşteriler'
+            : 'En Yüksek Net Bakiyeli Müşteriler';
+      const unitLabels: Record<string, string> = { gram: 'Gram', adet: 'Adet', TL: 'TL' };
+      const sections = Array.from(groups.entries()).map(([unit, ranked]) => {
+        ranked.sort((a, b) => b.total - a.total);
+        const lines = ranked
+          .slice(0, limit)
+          .map((row, index) => `${index + 1}. ${row.customer.ad} ${row.customer.soyad} — ${row.detail}`);
+        return `${unitLabels[unit] || unit} bazında:\n${lines.join('\n')}`;
+      });
+      return {
+        kind: 'query_result',
+        message: [
+          `${title}:`,
+          ...(groups.size > 1 ? ['Farklı takip birimleri ayrı ayrı sıralandı.'] : []),
+          ...sections,
+        ].join('\n\n'),
+        details: {
+          groups: Array.from(groups.entries()).map(([unit, ranked]) => ({
+            takipSekli: unit,
+            items: ranked.slice(0, limit),
+          })),
+        },
+      };
+    }
+
+    // overview or period_type_summary
+    let activeEmanetHolders = 0;
+    let activeDebtors = 0;
+    for (const c of snapshot.customers) {
+      const b = calculateMusteriBakiye(snapshot.emanets, snapshot.debts, c.id);
+      if (Object.values(b.emanet).some((v) => v > 0)) activeEmanetHolders += 1;
+      if (Object.values(b.borc).some((v) => v > 0)) activeDebtors += 1;
+    }
+    const genelEmanet = calculateGenelEmanetToplami(snapshot.emanets);
+    const genelBorc = calculateGenelBorcToplami(snapshot.debts);
+    const typeLines = snapshot.emanetTypes
+      .filter((t) => !filterTypeIds || filterTypeIds.has(t.id))
+      .map((t) => {
+        const e = genelEmanet[t.id] ?? 0;
+        const d = genelBorc[t.id] ?? 0;
+        return `• ${t.isim}: Emanet ${formatMiktarWithBirim(e, t.takipSekli)} | Borç ${formatMiktarWithBirim(d, t.takipSekli)}`;
+      });
+    return {
+      kind: 'query_result',
+      message: [
+        `Genel İşletme Özeti:`,
+        `• Toplam müşteri: ${snapshot.customers.length} (${activeEmanetHolders} emanetçi, ${activeDebtors} borçlu)`,
+        `• Toplam işlem: ${snapshot.emanets.length} emanet, ${snapshot.debts.length} borç kaydı`,
+        ...(typeLines.length > 0 ? typeLines : []),
+      ].join('\n'),
     };
   }
 
@@ -1487,14 +2623,22 @@ export function evaluateKatipIntent(params: {
     return {
       kind: 'query_result',
       message: [
-        `${fullName} (#${customer.sira}) Müşteri Bilgileri:`,
+        intent.openCustomerDetails
+          ? `${fullName} müşteri detaylarını açtım.`
+          : `${fullName} (#${customer.sira}) Müşteri Bilgileri:`,
         `• Telefon: ${customer.telefon || 'Belirtilmemiş'}`,
         `• E-posta: ${customer.email || 'Belirtilmemiş'}`,
         `• Adres: ${customer.adres || 'Belirtilmemiş'}`,
         `• Not: ${customer.not || 'Yok'}`,
         `• Genel Durum: ${bakiye.durum.genelDurum}`,
       ].join('\n'),
-      details: { customer, bakiye },
+      details: {
+        customer,
+        bakiye,
+        customerId: customer.id,
+        openCustomerDetails: intent.openCustomerDetails === true,
+        navigateTo: intent.openCustomerDetails ? `/musteriler/${encodeURIComponent(customer.id)}` : undefined,
+      },
     };
   }
 
@@ -1718,15 +2862,20 @@ export function evaluateKatipIntent(params: {
     };
   }
 
-  const amount = toPositiveAmount(intent.amount);
-  if (amount === null) {
+  const requestedAmount = toPositiveAmount(intent.amount);
+  if (requestedAmount === null) {
     return {
       kind: 'validation_error',
       message: 'İşlem miktarı sıfırdan büyük geçerli bir sayı olmalıdır.',
     };
   }
 
-  if (!intent.typeQuery || !intent.typeQuery.trim()) {
+  let typeQuery = (intent.typeQuery || '').trim();
+  if (!typeQuery && intent.intent === 'mutate_debt' && intent.amountUnit === 'TL') {
+    const tlTypes = snapshot.emanetTypes.filter((type) => normalizeTakipSekli(type.takipSekli) === 'TL');
+    if (tlTypes.length === 1) typeQuery = tlTypes[0].isim;
+  }
+  if (!typeQuery) {
     const availableList = snapshot.emanetTypes.map((t) => t.isim).join(', ');
     return {
       kind: 'clarification_needed',
@@ -1736,11 +2885,14 @@ export function evaluateKatipIntent(params: {
     };
   }
 
-  const matchedTypes = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+  let matchedTypes = resolveTypeMatches(snapshot.emanetTypes, typeQuery);
+  if (matchedTypes.length === 0 && /^(tl|lira|turk lirasi)$/i.test(foldTurkishForSearch(typeQuery))) {
+    matchedTypes = snapshot.emanetTypes.filter((type) => normalizeTakipSekli(type.takipSekli) === 'TL');
+  }
   if (matchedTypes.length === 0) {
     return {
       kind: 'clarification_needed',
-      message: `"${intent.typeQuery}" ile eşleşen bir tür bulunamadı. Lütfen geçerli bir tür adı belirtin.`,
+      message: `"${typeQuery}" ile eşleşen bir tür bulunamadı. Lütfen geçerli bir tür adı belirtin.`,
     };
   }
   if (matchedTypes.length > 1) {
@@ -1751,6 +2903,11 @@ export function evaluateKatipIntent(params: {
   }
 
   const tur = matchedTypes[0];
+  const normalizedAmount = normalizeAmountForTrackingUnit(requestedAmount, intent.amountUnit, tur.takipSekli);
+  if ('error' in normalizedAmount) {
+    return { kind: 'validation_error', message: normalizedAmount.error };
+  }
+  const amount = normalizedAmount.amount;
   const nowIso = now.toISOString();
   const recordId = `katip_${actionId}`;
 
@@ -1892,6 +3049,9 @@ export function validateActionAgainstLiveSnapshot(params: {
 
   if (operationType === 'customer-update') {
     const id = String(payload.id || musteriId || '').trim();
+    if (id !== musteriId) {
+      return { valid: false, reason: 'Güncellenecek müşteri kimliği onaylanan işlemle eşleşmiyor.' };
+    }
     const existing = snapshot.customers.find((c) => c.id === id);
     if (!existing) {
       return { valid: false, reason: 'Güncellenecek müşteri aktif müşteri listesinde bulunamadı.' };
@@ -1941,8 +3101,15 @@ export function validateActionAgainstLiveSnapshot(params: {
 
   const amount = toPositiveAmount(payload.miktar);
   const turId = String(payload.turId || '');
+  const payloadCustomerId = String(payload.musteriId || '');
   if (amount === null || !turId) {
     return { valid: false, reason: 'Geçersiz işlem tutarı veya türü.' };
+  }
+  if (payloadCustomerId !== musteriId) {
+    return { valid: false, reason: 'İşlem müşterisi onaylanan müşteriyle eşleşmiyor.' };
+  }
+  if (!snapshot.emanetTypes.some((type) => type.id === turId)) {
+    return { valid: false, reason: 'İşlem türü aktif tür kataloğunda bulunamadı.' };
   }
 
   const customerExists = snapshot.customers.some((c) => c.id === musteriId);

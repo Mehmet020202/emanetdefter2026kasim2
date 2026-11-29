@@ -185,6 +185,12 @@ export interface KatipApiResponse {
     recordId?: string;
     idempotentReplay?: boolean;
     epoch?: number;
+    conversationId?: string;
+    navigateTo?: string;
+    supersededActionId?: string;
+    decidedActionId?: string;
+    actionState?: 'completed' | 'cancelled' | 'failed';
+    reset?: boolean;
     statementPayload?: KatipStatementPayload;
     [key: string]: unknown;
   };
@@ -194,6 +200,8 @@ export interface KatipClientOptions {
   baseUrl?: string;
   getIdToken?: () => Promise<string>;
   fetchFn?: typeof fetch;
+  conversationId?: string;
+  clientMessageId?: string;
 }
 
 export class KatipClientError extends Error {
@@ -271,6 +279,14 @@ export function createClientMutationId(prefix = 'mut'): string {
       ? crypto.randomUUID().replace(/-/g, '')
       : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}_${raw.slice(0, 24)}`;
+}
+
+export function createKatipConversationId(): string {
+  return createClientMutationId('conv');
+}
+
+export function createKatipMessageId(): string {
+  return createClientMutationId('msg');
 }
 
 export function getLedgerEndpointForCommand(kind: LedgerCommand['kind']): string {
@@ -509,7 +525,12 @@ export async function sendKatipMessage(
 ): Promise<KatipApiResponse> {
   const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/message',
-    { message, source: 'web' },
+    {
+      message,
+      source: 'web',
+      conversationId: options?.conversationId,
+      clientMessageId: options?.clientMessageId,
+    },
     options,
   );
   assertKatipApiResponse(data);
@@ -522,7 +543,7 @@ export async function confirmKatipAction(
 ): Promise<KatipApiResponse> {
   const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/confirm',
-    { actionId },
+    { actionId, conversationId: options?.conversationId },
     options,
   );
   assertKatipApiResponse(data);
@@ -535,7 +556,19 @@ export async function cancelKatipAction(
 ): Promise<KatipApiResponse> {
   const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/cancel',
-    { actionId },
+    { actionId, conversationId: options?.conversationId },
+    options,
+  );
+  assertKatipApiResponse(data);
+  return data;
+}
+
+export async function resetKatipConversation(
+  options?: KatipClientOptions,
+): Promise<KatipApiResponse> {
+  const { data } = await postWorkerJson<KatipApiResponse>(
+    '/api/katip/reset',
+    { conversationId: options?.conversationId },
     options,
   );
   assertKatipApiResponse(data);

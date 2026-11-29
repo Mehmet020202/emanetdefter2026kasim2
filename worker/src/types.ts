@@ -1,4 +1,6 @@
 import type {
+  AppSettings,
+  BackupFrequency,
   BorcIslemTipi,
   Customer,
   DebtRecord,
@@ -6,6 +8,7 @@ import type {
   EmanetRecord,
   EmanetType,
   TakipSekli,
+  ThemePreference,
   TrashRecord,
 } from '../../src/types';
 
@@ -26,6 +29,7 @@ export interface LedgerSnapshot {
   debts: DebtRecord[];
   emanetTypes: EmanetType[];
   trash?: TrashRecord[];
+  settings?: Partial<AppSettings>;
 }
 
 export type KatipSource = 'web' | 'telegram';
@@ -36,8 +40,13 @@ export const KATIP_INTENT_VALUES = [
   'query_customer_search',
   'query_customer_transactions',
   'query_customer_report',
+  'query_customer_count',
+  'query_receivable_total',
   'query_date_transactions',
   'query_daily_summary',
+  'query_latest_transaction',
+  'query_emanet_holders',
+  'query_period_comparison',
   'query_type_balance',
   'query_type_info',
   'query_emanet_report',
@@ -59,8 +68,13 @@ export const KATIP_INTENT_VALUES = [
   'mutate_transaction_delete',
   'query_trash',
   'mutate_trash_restore',
+  'mutate_trash_delete_permanent',
   'mutate_trash_empty',
   'mutate_settings_update',
+  'query_settings',
+  'mutate_transaction_update',
+  'query_analytics',
+  'chat_response',
 ] as const;
 
 export type KatipIntentType = (typeof KATIP_INTENT_VALUES)[number];
@@ -71,7 +85,16 @@ export function isKatipIntentType(value: unknown): value is KatipIntentType {
   return typeof value === 'string' && KATIP_INTENT_SET.has(value);
 }
 
-export type DateRangePreset = 'today' | 'this_week' | 'this_month' | 'all' | 'custom';
+export type DateRangePreset =
+  | 'today'
+  | 'yesterday'
+  | 'this_week'
+  | 'last_week'
+  | 'last_7_days'
+  | 'this_month'
+  | 'last_month'
+  | 'all'
+  | 'custom';
 
 export interface KatipDateFilter {
   preset: DateRangePreset;
@@ -89,9 +112,12 @@ export interface ParsedKatipIntent {
   emanetIslemTipi?: EmanetIslemTipi;
   borcIslemTipi?: BorcIslemTipi;
   amount?: number;
+  amountUnit?: 'gram' | 'kilogram' | 'adet' | 'TL';
   note?: string;
   dateFilter?: KatipDateFilter;
   limit?: number;
+  /** Server-only navigation hint for contextual "aç" commands. */
+  openCustomerDetails?: boolean;
   newCustomer?: {
     ad: string;
     soyad?: string;
@@ -124,10 +150,25 @@ export interface ParsedKatipIntent {
   };
   trashQuery?: string;
   settingsUpdate?: {
-    firmaAdi?: string;
-    yetkili?: string;
-    telefon?: string;
-    adres?: string;
+    theme?: ThemePreference;
+    autoBackup?: boolean;
+    backupFrequency?: BackupFrequency;
+  };
+  assistantReply?: string;
+  secondaryCustomerQuery?: string;
+  analyticsMetric?:
+    | 'top_emanet'
+    | 'top_debt'
+    | 'top_net'
+    | 'compare_customers'
+    | 'missing_contact'
+    | 'inactive_customers'
+    | 'period_type_summary'
+    | 'overview';
+  transactionUpdate?: {
+    amount?: number;
+    note?: string;
+    typeQuery?: string;
   };
 }
 
@@ -135,11 +176,27 @@ export interface KatipConversationContext {
   source: KatipSource;
   conversationId: string;
   activeCustomerId?: string;
+  customerCandidateIds?: string[];
   lastIntent?: KatipIntentType;
+  lastResultKind?: KatipPreviewResult['kind'];
+  lastDateFilter?: KatipDateFilter;
+  recentUserMessages?: string[];
+  pendingDraft?: ParsedKatipIntent;
+  pendingActionId?: string;
   updatedAt: number;
 }
 
 export type KatipConversationContextInput = Omit<KatipConversationContext, 'updatedAt'>;
+
+export interface KatipMessageReceipt {
+  uid: string;
+  source: KatipSource;
+  conversationId: string;
+  clientMessageId: string;
+  message: string;
+  responseJson: string;
+  updatedAt: number;
+}
 
 export interface KatipPreviewResult {
   kind: 'query_result' | 'needs_confirmation' | 'clarification_needed' | 'validation_error';
@@ -182,6 +239,7 @@ export interface PendingActionInput {
   actionId: string;
   uid: string;
   source: KatipSource;
+  conversationId?: string;
   summary: string;
   musteriId: string;
   targetCollection: TargetCollection;
@@ -238,6 +296,7 @@ export interface StoredPendingAction {
   actionId: string;
   uid: string;
   source: KatipSource;
+  conversationId?: string;
   summary: string;
   musteriId: string;
   targetCollection: TargetCollection;

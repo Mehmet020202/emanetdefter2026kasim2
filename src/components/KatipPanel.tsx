@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Check,
   Mic,
@@ -15,7 +16,10 @@ import { formatDate, formatMiktarWithBirim, formatNetBakiye } from '../lib/calcu
 import {
   cancelKatipAction,
   confirmKatipAction,
+  createKatipConversationId,
+  createKatipMessageId,
   isWorkerCoordinatorEnabled,
+  resetKatipConversation,
   resolveKatipCancellationState,
   sendKatipMessage,
   type KatipApiResponse,
@@ -30,6 +34,7 @@ import {
   stopTurkishSpeech,
   type VoiceRecognitionSession,
 } from '../lib/katipSpeech';
+import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 
 export interface KatipChatEntry {
@@ -44,6 +49,60 @@ export interface KatipChatEntry {
   actionState?: 'pending' | 'confirming' | 'cancelling' | 'completed' | 'cancelled' | 'failed';
   actionResultMessage?: string;
   statementPayload?: KatipStatementPayload;
+  retryClientMessageId?: string;
+  retryText?: string;
+}
+
+function synchronizeActionStates(
+  messages: KatipChatEntry[],
+  response: KatipApiResponse,
+): KatipChatEntry[] {
+  const decidedState =
+    response.details?.actionState ??
+    (response.kind === 'completed'
+      ? 'completed'
+      : response.kind === 'cancelled'
+        ? 'cancelled'
+        : undefined);
+  const decidedActionId =
+    response.actionId &&
+    (response.details?.decidedActionId === response.actionId || decidedState !== undefined)
+      ? response.actionId
+      : undefined;
+  const supersededActionId = response.details?.supersededActionId;
+
+  return messages.map((entry) => {
+    if (decidedActionId && entry.actionId === decidedActionId && decidedState) {
+      return {
+        ...entry,
+        actionState: decidedState,
+        actionResultMessage: response.message,
+      };
+    }
+    if (
+      response.details?.reset === true &&
+      entry.actionState &&
+      ['pending', 'confirming', 'cancelling'].includes(entry.actionState)
+    ) {
+      return {
+        ...entry,
+        actionState: 'cancelled',
+        actionResultMessage: response.message,
+      };
+    }
+    if (
+      supersededActionId &&
+      entry.actionId === supersededActionId &&
+      entry.actionState === 'pending'
+    ) {
+      return {
+        ...entry,
+        actionState: 'cancelled',
+        actionResultMessage: 'Yeni işlem hazırlandığı için önceki onay iptal edildi.',
+      };
+    }
+    return entry;
+  });
 }
 
 const SAMPLE_COMMANDS: string[] = [
@@ -62,14 +121,22 @@ interface KatipPanelProps {
 
 export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientOptions }) => {
   const toast = useToast();
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const ownerUid = user?.uid ?? '';
   const workerEnabled = isWorkerCoordinatorEnabled(clientOptions?.baseUrl);
   const sttSupported = useMemo(() => isSpeechRecognitionSupported(), []);
   const ttsSupported = useMemo(() => isSpeechSynthesisSupported(), []);
 
+  const [session, setSession] = useState(() => ({
+    ownerUid,
+    conversationId: createKatipConversationId(),
+  }));
   const [messages, setMessages] = useState<KatipChatEntry[]>([]);
   const [inputText, setInputText] = useState('');
   const [interimVoiceText, setInterimVoiceText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isResetting, setIsResetting] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(false);
@@ -78,7 +145,31 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const voiceSessionRef = useRef<VoiceRecognitionSession | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const sendLockRef = useRef(false);
+  const resetLockRef = useRef(false);
+  const resetOperationRef = useRef(0);
   const actionLockSetRef = useRef<Set<string>>(new Set());
+  const sessionRef = useRef(session);
+  const sessionVersionRef = useRef(0);
+
+  useEffect(() => {
+    if (sessionRef.current.ownerUid === ownerUid) return;
+    const nextSession = { ownerUid, conversationId: createKatipConversationId() };
+    sessionRef.current = nextSession;
+    sessionVersionRef.current += 1;
+    setSession(nextSession);
+    setMessages([]);
+    setInputText('');
+    setVoiceError(null);
+    setIsSending(false);
+    setIsResetting(false);
+    sendLockRef.current = false;
+    resetLockRef.current = false;
+    resetOperationRef.current += 1;
+    actionLockSetRef.current.clear();
+    voiceSessionRef.current?.abort();
+    stopTurkishSpeech();
+    setSpeakingMessageId(null);
+  }, [ownerUid]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -109,29 +200,53 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   );
 
   const submitCommand = useCallback(
-    async (rawText: string, inputMode: 'text' | 'voice' = 'text') => {
+    async (
+      rawText: string,
+      inputMode: 'text' | 'voice' = 'text',
+      retryClientMessageId?: string,
+    ) => {
       const text = rawText.trim();
-      if (!text || sendLockRef.current) return;
+      if (
+        !text ||
+        sendLockRef.current ||
+        resetLockRef.current ||
+        actionLockSetRef.current.size > 0
+      ) {
+        return;
+      }
 
+      const requestVersion = sessionVersionRef.current;
+      const conversationId = sessionRef.current.conversationId;
+      const clientMessageId = retryClientMessageId ?? createKatipMessageId();
       sendLockRef.current = true;
       setVoiceError(null);
       const userEntry: KatipChatEntry = {
-        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: `u_${clientMessageId}`,
         role: 'user',
         inputMode,
         text,
         createdAt: new Date().toISOString(),
       };
 
-      setMessages((prev) => [...prev, userEntry]);
+      setMessages((prev) => {
+        const withoutPreviousError = retryClientMessageId
+          ? prev.filter((entry) => entry.id !== `e_${clientMessageId}`)
+          : prev;
+        return retryClientMessageId ? withoutPreviousError : [...withoutPreviousError, userEntry];
+      });
       if (inputMode === 'text') {
         setInputText('');
       }
       setIsSending(true);
 
       try {
-        const res = await sendKatipMessage(text, clientOptions);
-        const assistantId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const res = await sendKatipMessage(text, {
+          ...clientOptions,
+          conversationId,
+          clientMessageId,
+        });
+        if (sessionVersionRef.current !== requestVersion) return;
+        const assistantId = `a_${clientMessageId}`;
         const assistantEntry: KatipChatEntry = {
           id: assistantId,
           role: 'assistant',
@@ -144,7 +259,10 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           statementPayload: res.details?.statementPayload,
         };
 
-        setMessages((prev) => [...prev, assistantEntry]);
+        setMessages((prev) => [...synchronizeActionStates(prev, res), assistantEntry]);
+        if (typeof res.details?.navigateTo === 'string' && res.details.navigateTo.startsWith('/musteriler/')) {
+          navigate(res.details.navigateTo);
+        }
 
         if (autoSpeak && ttsSupported) {
           speakTurkishText(res.message, {
@@ -154,6 +272,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           });
         }
       } catch (err) {
+        if (sessionVersionRef.current !== requestVersion) return;
         const msg = err instanceof Error ? err.message : 'KÂTİP komut işlenemedi.';
         if (inputMode === 'text') {
           setInputText((curr) => (curr ? curr : text));
@@ -161,20 +280,24 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         setMessages((prev) => [
           ...prev,
           {
-            id: `e_${Date.now()}`,
+            id: `e_${clientMessageId}`,
             role: 'assistant',
             text: msg,
             createdAt: new Date().toISOString(),
             responseKind: 'error',
+            retryClientMessageId: clientMessageId,
+            retryText: text,
           },
         ]);
         toast.error('KÂTİP hatası', msg);
       } finally {
-        sendLockRef.current = false;
-        setIsSending(false);
+        if (sessionVersionRef.current === requestVersion) {
+          sendLockRef.current = false;
+          setIsSending(false);
+        }
       }
     },
-    [clientOptions, autoSpeak, ttsSupported, toast],
+    [clientOptions, autoSpeak, ttsSupported, toast, navigate],
   );
 
   const handleToggleMicrophone = () => {
@@ -230,7 +353,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const handleConfirmAction = async (entry: KatipChatEntry) => {
     if (!entry.actionId || entry.actionState !== 'pending') return;
-    if (actionLockSetRef.current.has(entry.actionId)) return;
+    if (
+      sendLockRef.current ||
+      resetLockRef.current ||
+      actionLockSetRef.current.has(entry.actionId)
+    ) {
+      return;
+    }
+    const requestVersion = sessionVersionRef.current;
+    const conversationId = sessionRef.current.conversationId;
     actionLockSetRef.current.add(entry.actionId);
 
     setMessages((prev) =>
@@ -238,38 +369,22 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     );
 
     try {
-      const res = await confirmKatipAction(entry.actionId, clientOptions);
+      const res = await confirmKatipAction(entry.actionId, {
+        ...clientOptions,
+        conversationId,
+      });
+      if (sessionVersionRef.current !== requestVersion) return;
+      setMessages((prev) => synchronizeActionStates(prev, res));
       if (res.ok) {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === entry.id
-              ? {
-                  ...m,
-                  actionState: 'completed',
-                  actionResultMessage: res.message,
-                }
-              : m,
-          ),
-        );
         toast.success('KÂTİP işlemi tamamlandı', res.message);
         if (autoSpeak && ttsSupported) {
           speakTurkishText(res.message);
         }
       } else {
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.id === entry.id
-              ? {
-                  ...m,
-                  actionState: 'failed',
-                  actionResultMessage: res.message,
-                }
-              : m,
-          ),
-        );
         toast.warning('İşlem uygulanamadı', res.message);
       }
     } catch (err) {
+      if (sessionVersionRef.current !== requestVersion) return;
       const msg = err instanceof Error ? err.message : 'Onay sırasında hata oluştu.';
       setMessages((prev) =>
         prev.map((m) =>
@@ -290,7 +405,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const handleCancelAction = async (entry: KatipChatEntry) => {
     if (!entry.actionId || entry.actionState !== 'pending') return;
-    if (actionLockSetRef.current.has(entry.actionId)) return;
+    if (
+      sendLockRef.current ||
+      resetLockRef.current ||
+      actionLockSetRef.current.has(entry.actionId)
+    ) {
+      return;
+    }
+    const requestVersion = sessionVersionRef.current;
+    const conversationId = sessionRef.current.conversationId;
     actionLockSetRef.current.add(entry.actionId);
 
     setMessages((prev) =>
@@ -298,7 +421,11 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     );
 
     try {
-      const res = await cancelKatipAction(entry.actionId, clientOptions);
+      const res = await cancelKatipAction(entry.actionId, {
+        ...clientOptions,
+        conversationId,
+      });
+      if (sessionVersionRef.current !== requestVersion) return;
       const nextState = resolveKatipCancellationState(res);
       setMessages((prev) =>
         prev.map((m) =>
@@ -317,6 +444,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         toast.warning('İptal uygulanamadı', res.message || 'İşlem iptal edilemedi.');
       }
     } catch (err) {
+      if (sessionVersionRef.current !== requestVersion) return;
       const msg = err instanceof Error ? err.message : 'İptal sırasında hata oluştu.';
       setMessages((prev) =>
         prev.map((m) =>
@@ -346,11 +474,43 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     }
   };
 
-  const handleClearChat = () => {
-    stopTurkishSpeech();
-    setSpeakingMessageId(null);
-    setMessages([]);
-    setVoiceError(null);
+  const handleClearChat = async () => {
+    if (resetLockRef.current || sendLockRef.current || actionLockSetRef.current.size > 0) return;
+    resetLockRef.current = true;
+    const resetOperation = ++resetOperationRef.current;
+    setIsResetting(true);
+    const requestVersion = sessionVersionRef.current;
+    const previousConversationId = sessionRef.current.conversationId;
+
+    try {
+      const res = await resetKatipConversation({
+        ...clientOptions,
+        conversationId: previousConversationId,
+      });
+      if (!res.ok) throw new Error(res.message);
+      if (sessionVersionRef.current !== requestVersion) return;
+      const nextSession = {
+        ownerUid: sessionRef.current.ownerUid,
+        conversationId: createKatipConversationId(),
+      };
+      sessionRef.current = nextSession;
+      sessionVersionRef.current += 1;
+      setSession(nextSession);
+      stopTurkishSpeech();
+      setSpeakingMessageId(null);
+      setMessages([]);
+      setInputText('');
+      setVoiceError(null);
+    } catch (err) {
+      if (sessionVersionRef.current !== requestVersion) return;
+      const msg = err instanceof Error ? err.message : 'Konuşma bağlamı temizlenemedi.';
+      toast.error('KÂTİP sıfırlama hatası', msg);
+    } finally {
+      if (resetOperationRef.current === resetOperation) {
+        resetLockRef.current = false;
+        setIsResetting(false);
+      }
+    }
   };
 
   const statusBadge = !workerEnabled
@@ -365,9 +525,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           className:
             'border-[#B91C1C]/35 bg-[#B91C1C]/10 text-[#B91C1C] dark:border-[#F87171]/35 dark:text-[#F87171]',
         }
-      : isSending
+      : isSending || isResetting
         ? {
-            label: 'İşleniyor',
+            label: isResetting ? 'Temizleniyor' : 'İşleniyor',
             className:
               'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]',
           }
@@ -424,11 +584,12 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           {messages.length > 0 && (
             <button
               type="button"
-              onClick={handleClearChat}
-              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#E5DFD3] px-2.5 py-1.5 text-xs font-medium text-[#524E46] transition-colors hover:bg-[#F7F4EE] dark:border-[#302E29] dark:text-[#CFC9BD] dark:hover:bg-[#24231E]"
+              onClick={() => void handleClearChat()}
+              disabled={isSending || isResetting}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#E5DFD3] px-2.5 py-1.5 text-xs font-medium text-[#524E46] transition-colors hover:bg-[#F7F4EE] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#302E29] dark:text-[#CFC9BD] dark:hover:bg-[#24231E]"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span>Temizle</span>
+              <span>{isResetting ? 'Temizleniyor' : 'Temizle'}</span>
             </button>
           )}
         </div>
@@ -504,6 +665,21 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
                   </div>
 
                   <div className="whitespace-pre-line leading-relaxed">{entry.text}</div>
+
+                  {entry.responseKind === 'error' &&
+                    entry.retryClientMessageId &&
+                    entry.retryText && (
+                      <button
+                        type="button"
+                        disabled={isSending || isResetting}
+                        onClick={() =>
+                          void submitCommand(entry.retryText!, 'text', entry.retryClientMessageId)
+                        }
+                        className="mt-2 inline-flex min-h-8 items-center rounded-md border border-[#D5CEC0] px-2.5 py-1 text-[11px] font-semibold text-[#524E46] transition-colors hover:bg-[#F3EFE6] disabled:opacity-50 dark:border-[#3A3730] dark:text-[#CFC9BD] dark:hover:bg-[#262520]"
+                      >
+                        Tekrar dene
+                      </button>
+                    )}
 
                   {/* Statement Table (when KÂTİP builds statementPayload) */}
                   {entry.statementPayload && (

@@ -135,10 +135,17 @@ export interface LedgerCommandResult {
 export interface KatipMessageRequest {
   message: string;
   source?: 'web';
+  conversationId?: string;
+  clientMessageId?: string;
 }
 
 export interface KatipActionDecisionRequest {
   actionId: string;
+  conversationId?: string;
+}
+
+export interface KatipResetRequest {
+  conversationId?: string;
 }
 
 export interface KatipApiResponse {

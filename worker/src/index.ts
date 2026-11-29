@@ -83,6 +83,31 @@ async function readJsonBody<T = Record<string, unknown>>(request: Request): Prom
   }
 }
 
+function readSessionId(value: unknown, fallback = 'default'): string {
+  const id = typeof value === 'string' ? value.trim() : fallback;
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    throw new AuthVerificationError('Geçersiz KÂTİP konuşma kimliği.', 400);
+  }
+  return id;
+}
+
+function readClientMessageId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+    throw new AuthVerificationError('Geçersiz KÂTİP mesaj kimliği.', 400);
+  }
+  return id;
+}
+
+function readActionId(value: unknown): string {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!id || id.length > 200) {
+    throw new AuthVerificationError('Geçerli bir işlem kimliği gerekli.', 400);
+  }
+  return id;
+}
+
 async function authenticateWebRequest(
   request: Request,
   env: WorkerEnv,
@@ -291,12 +316,18 @@ export default {
       const stub = env.KATIP_COORDINATOR.get(env.KATIP_COORDINATOR.idFromName(verifiedUid));
 
       if (url.pathname === '/api/katip/message') {
+        const message = typeof body.message === 'string' ? body.message.trim() : '';
+        if (!message || message.length > 4000) {
+          throw new AuthVerificationError('KÂTİP mesajı 1-4000 karakter arasında olmalıdır.', 400);
+        }
         const doRes = await stub.fetch('https://katip-do.internal/do/katip-message', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             uid: verifiedUid,
-            message: typeof body.message === 'string' ? body.message : '',
+            message,
+            conversationId: readSessionId(body.conversationId),
+            clientMessageId: readClientMessageId(body.clientMessageId),
           }),
         });
         return withCors(doRes, corsHeaders);
@@ -308,7 +339,8 @@ export default {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             uid: verifiedUid,
-            actionId: typeof body.actionId === 'string' ? body.actionId : '',
+            actionId: readActionId(body.actionId),
+            conversationId: readSessionId(body.conversationId),
           }),
         });
         return withCors(doRes, corsHeaders);
@@ -320,7 +352,20 @@ export default {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             uid: verifiedUid,
-            actionId: typeof body.actionId === 'string' ? body.actionId : '',
+            actionId: readActionId(body.actionId),
+            conversationId: readSessionId(body.conversationId),
+          }),
+        });
+        return withCors(doRes, corsHeaders);
+      }
+
+      if (url.pathname === '/api/katip/reset') {
+        const doRes = await stub.fetch('https://katip-do.internal/do/katip-reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uid: verifiedUid,
+            conversationId: readSessionId(body.conversationId),
           }),
         });
         return withCors(doRes, corsHeaders);

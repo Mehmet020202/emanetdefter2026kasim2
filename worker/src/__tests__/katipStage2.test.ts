@@ -445,7 +445,8 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
               });
             }
 
-            const prompt = reqJson.contents?.[0]?.parts?.[0]?.text || '';
+            const currentContent = reqJson.contents?.[reqJson.contents.length - 1];
+            const prompt = currentContent?.parts?.[0]?.text || '';
             const lowerPrompt = prompt.toLowerCase();
             const matchedAmount = prompt.match(/(\d+(?:[.,]\d+)?)/);
             const parsedNum = matchedAmount ? Number(matchedAmount[1].replace(',', '.')) : 10;

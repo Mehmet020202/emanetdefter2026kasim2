@@ -1,7 +1,9 @@
 import type {
   KatipConversationContext,
   KatipConversationContextInput,
+  KatipMessageReceipt,
   KatipSource,
+  ParsedKatipIntent,
   PendingActionInput,
   PendingActionStatus,
   SqlStorageLike,
@@ -18,6 +20,82 @@ export const KATIP_CONVERSATION_TTL_MS = 30 * 60 * 1000;
 
 function conversationKey(uid: string, source: KatipSource, conversationId: string): string {
   return JSON.stringify([uid, source, conversationId]);
+}
+
+function messageReceiptKey(
+  uid: string,
+  source: KatipSource,
+  conversationId: string,
+  clientMessageId: string,
+): string {
+  return JSON.stringify([uid, source, conversationId, clientMessageId]);
+}
+
+function readPendingDraft(value: unknown): ParsedKatipIntent | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const parsed = value as ParsedKatipIntent;
+  return isKatipIntentType(parsed.intent) ? parsed : undefined;
+}
+
+function parseStoredDraft(value: unknown): ParsedKatipIntent | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  try {
+    return readPendingDraft(JSON.parse(value));
+  } catch {
+    return undefined;
+  }
+}
+
+function mapConversationRow(
+  row: Record<string, unknown>,
+  source: KatipSource,
+  conversationId: string,
+  updatedAt: number,
+): KatipConversationContext {
+  let state: Record<string, unknown> = {};
+  if (typeof row.state_json === 'string' && row.state_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.state_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        state = parsed as Record<string, unknown>;
+      }
+    } catch {
+      state = {};
+    }
+  }
+
+  const resultKinds = new Set(['query_result', 'needs_confirmation', 'clarification_needed', 'validation_error']);
+  const lastResultKind = resultKinds.has(String(state.lastResultKind))
+    ? (state.lastResultKind as KatipConversationContext['lastResultKind'])
+    : undefined;
+  const lastDateFilter =
+    state.lastDateFilter && typeof state.lastDateFilter === 'object'
+      ? (state.lastDateFilter as KatipConversationContext['lastDateFilter'])
+      : undefined;
+
+  return {
+    source,
+    conversationId,
+    activeCustomerId: row.active_customer_id ? String(row.active_customer_id) : undefined,
+    customerCandidateIds: Array.isArray(state.customerCandidateIds)
+      ? state.customerCandidateIds.filter((id): id is string => typeof id === 'string').slice(0, 20)
+      : undefined,
+    lastIntent: isKatipIntentType(row.last_intent) ? row.last_intent : undefined,
+    lastResultKind,
+    lastDateFilter,
+    recentUserMessages: Array.isArray(state.recentUserMessages)
+      ? state.recentUserMessages
+          .filter((message): message is string => typeof message === 'string')
+          .slice(-6)
+      : undefined,
+    pendingDraft:
+      readPendingDraft(state.pendingDraft) ?? parseStoredDraft(row.pending_draft_json),
+    pendingActionId:
+      typeof state.pendingActionId === 'string' && state.pendingActionId
+        ? state.pendingActionId
+        : undefined,
+    updatedAt,
+  };
 }
 
 export interface WalStore {
@@ -59,6 +137,14 @@ export interface WalStore {
     input: KatipConversationContextInput,
     now?: number,
   ): void;
+
+  getMessageReceipt(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    clientMessageId: string,
+  ): KatipMessageReceipt | null;
+  saveMessageReceipt(receipt: KatipMessageReceipt): void;
 }
 
 /**
@@ -88,6 +174,7 @@ export class SqliteWalStore implements WalStore {
         action_id TEXT PRIMARY KEY,
         uid TEXT NOT NULL,
         source TEXT NOT NULL,
+        conversation_id TEXT,
         summary TEXT NOT NULL,
         musteri_id TEXT NOT NULL,
         target_collection TEXT NOT NULL,
@@ -141,6 +228,35 @@ export class SqliteWalStore implements WalStore {
         conversation_id TEXT NOT NULL,
         active_customer_id TEXT,
         last_intent TEXT,
+        pending_draft_json TEXT,
+        state_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    try {
+      this.sql.exec('ALTER TABLE pending_actions ADD COLUMN conversation_id TEXT;');
+    } catch {
+      // Column already exists on upgraded tables.
+    }
+    try {
+      this.sql.exec('ALTER TABLE katip_conversations ADD COLUMN pending_draft_json TEXT;');
+    } catch {
+      // Column already exists on upgraded tables.
+    }
+    try {
+      this.sql.exec('ALTER TABLE katip_conversations ADD COLUMN state_json TEXT;');
+    } catch {
+      // Column already exists on upgraded tables.
+    }
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS katip_message_receipts (
+        receipt_key TEXT PRIMARY KEY,
+        uid TEXT NOT NULL,
+        source TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        client_message_id TEXT NOT NULL,
+        message TEXT NOT NULL,
+        response_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
     `);
@@ -168,6 +284,7 @@ export class SqliteWalStore implements WalStore {
       actionId: input.actionId,
       uid: input.uid,
       source: input.source,
+      conversationId: input.conversationId,
       summary: input.summary,
       musteriId: input.musteriId,
       targetCollection: input.targetCollection,
@@ -182,13 +299,14 @@ export class SqliteWalStore implements WalStore {
 
     this.sql.exec(
       `INSERT OR REPLACE INTO pending_actions (
-        action_id, uid, source, summary, musteri_id, target_collection,
+        action_id, uid, source, conversation_id, summary, musteri_id, target_collection,
         deterministic_record_id, operation_type, payload_json, status,
         expires_at, created_at, updated_at, result_message
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       stored.actionId,
       stored.uid,
       stored.source,
+      stored.conversationId ?? null,
       stored.summary,
       stored.musteriId,
       stored.targetCollection,
@@ -213,6 +331,7 @@ export class SqliteWalStore implements WalStore {
       actionId: String(row.action_id),
       uid: String(row.uid),
       source: row.source === 'telegram' ? 'telegram' : 'web',
+      conversationId: row.conversation_id ? String(row.conversation_id) : undefined,
       summary: String(row.summary),
       musteriId: String(row.musteri_id),
       targetCollection: row.target_collection as TargetCollection,
@@ -333,14 +452,7 @@ export class SqliteWalStore implements WalStore {
       return null;
     }
 
-    const lastIntent = row.last_intent;
-    return {
-      source,
-      conversationId,
-      activeCustomerId: row.active_customer_id ? String(row.active_customer_id) : undefined,
-      lastIntent: isKatipIntentType(lastIntent) ? lastIntent : undefined,
-      updatedAt,
-    };
+    return mapConversationRow(row, source, conversationId, updatedAt);
   }
 
   public saveConversationContext(
@@ -348,17 +460,72 @@ export class SqliteWalStore implements WalStore {
     input: KatipConversationContextInput,
     now = Date.now(),
   ): void {
+    const stateJson = JSON.stringify({
+      customerCandidateIds: input.customerCandidateIds,
+      lastResultKind: input.lastResultKind,
+      lastDateFilter: input.lastDateFilter,
+      recentUserMessages: input.recentUserMessages?.slice(-6),
+      pendingDraft: input.pendingDraft,
+      pendingActionId: input.pendingActionId,
+    });
     this.sql.exec(
       `INSERT OR REPLACE INTO katip_conversations (
-        conversation_key, uid, source, conversation_id, active_customer_id, last_intent, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        conversation_key, uid, source, conversation_id, active_customer_id, last_intent, pending_draft_json, state_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       conversationKey(uid, input.source, input.conversationId),
       uid,
       input.source,
       input.conversationId,
       input.activeCustomerId ?? null,
       input.lastIntent ?? null,
+      input.pendingDraft ? JSON.stringify(input.pendingDraft) : null,
+      stateJson,
       now,
+    );
+  }
+
+  public getMessageReceipt(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    clientMessageId: string,
+  ): KatipMessageReceipt | null {
+    const row = this.sql
+      .exec<Record<string, unknown>>(
+        'SELECT * FROM katip_message_receipts WHERE receipt_key = ?',
+        messageReceiptKey(uid, source, conversationId, clientMessageId),
+      )
+      .toArray()[0];
+    if (!row) return null;
+    return {
+      uid: String(row.uid),
+      source: row.source === 'telegram' ? 'telegram' : 'web',
+      conversationId: String(row.conversation_id),
+      clientMessageId: String(row.client_message_id),
+      message: String(row.message),
+      responseJson: String(row.response_json),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  public saveMessageReceipt(receipt: KatipMessageReceipt): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO katip_message_receipts (
+        receipt_key, uid, source, conversation_id, client_message_id, message, response_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      messageReceiptKey(
+        receipt.uid,
+        receipt.source,
+        receipt.conversationId,
+        receipt.clientMessageId,
+      ),
+      receipt.uid,
+      receipt.source,
+      receipt.conversationId,
+      receipt.clientMessageId,
+      receipt.message,
+      receipt.responseJson,
+      receipt.updatedAt,
     );
   }
 
@@ -416,6 +583,7 @@ export class InMemoryWalBacking {
   public readonly walEntries = new Map<string, WalEntry>();
   public readonly telegramUpdates = new Map<number, TelegramUpdateRecord>();
   public readonly conversationContexts = new Map<string, KatipConversationContext>();
+  public readonly messageReceipts = new Map<string, KatipMessageReceipt>();
 }
 
 export class InMemoryWalStore implements WalStore {
@@ -447,6 +615,7 @@ export class InMemoryWalStore implements WalStore {
       actionId: input.actionId,
       uid: input.uid,
       source: input.source,
+      conversationId: input.conversationId,
       summary: input.summary,
       musteriId: input.musteriId,
       targetCollection: input.targetCollection,
@@ -538,7 +707,12 @@ export class InMemoryWalStore implements WalStore {
       this.backing.conversationContexts.delete(key);
       return null;
     }
-    return { ...found };
+    return {
+      ...found,
+      customerCandidateIds: found.customerCandidateIds ? [...found.customerCandidateIds] : undefined,
+      recentUserMessages: found.recentUserMessages ? [...found.recentUserMessages] : undefined,
+      pendingDraft: found.pendingDraft ? { ...found.pendingDraft } : undefined,
+    };
   }
 
   public saveConversationContext(
@@ -550,12 +724,42 @@ export class InMemoryWalStore implements WalStore {
       source: input.source,
       conversationId: input.conversationId,
       activeCustomerId: input.activeCustomerId,
+      customerCandidateIds: input.customerCandidateIds ? [...input.customerCandidateIds] : undefined,
       lastIntent: input.lastIntent,
+      lastResultKind: input.lastResultKind,
+      lastDateFilter: input.lastDateFilter,
+      recentUserMessages: input.recentUserMessages?.slice(-6),
+      pendingDraft: input.pendingDraft ? { ...input.pendingDraft } : undefined,
+      pendingActionId: input.pendingActionId,
       updatedAt: now,
     };
     this.backing.conversationContexts.set(
       conversationKey(uid, input.source, input.conversationId),
       stored,
+    );
+  }
+
+  public getMessageReceipt(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    clientMessageId: string,
+  ): KatipMessageReceipt | null {
+    const found = this.backing.messageReceipts.get(
+      messageReceiptKey(uid, source, conversationId, clientMessageId),
+    );
+    return found ? { ...found } : null;
+  }
+
+  public saveMessageReceipt(receipt: KatipMessageReceipt): void {
+    this.backing.messageReceipts.set(
+      messageReceiptKey(
+        receipt.uid,
+        receipt.source,
+        receipt.conversationId,
+        receipt.clientMessageId,
+      ),
+      { ...receipt },
     );
   }
 

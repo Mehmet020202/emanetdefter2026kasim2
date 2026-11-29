@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { calculateMusteriEmanetToplami } from '../../../src/lib/calculations.js';
 import { KatipCoordinator, StaleEpochError } from '../coordinator';
 import { base64UrlEncodeJson } from '../firebaseAuth';
-import { applyKatipConversationContext, evaluateKatipIntent, resolveDateBounds } from '../katipCore';
+import {
+  applyKatipConversationContext,
+  evaluateKatipIntent,
+  mergePendingDraftWithIntent,
+  resolveDateBounds,
+} from '../katipCore';
 import { MockRtdbAdapter } from '../rtdbRuleSimulator';
 import type { LedgerSnapshot, SqlStorageLike } from '../types';
 import { InMemoryWalBacking, InMemoryWalStore, KATIP_CONVERSATION_TTL_MS, SqliteWalStore } from '../walStore';
@@ -895,5 +900,100 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
     expect(sqlQueries.some((q) => q.query.includes('UPDATE fencing_state SET current_epoch = ?'))).toBe(
       true,
     );
+  });
+
+  it('extracts numeric amount fallback and strips units from typeQuery for "Ahmet\'e 25 gram 22 ayar altın emanet ekle."', () => {
+    const snapshot = createSampleSnapshot();
+    const preview = evaluateKatipIntent({
+      intent: {
+        intent: 'mutate_emanet',
+        customerQuery: 'Ahmet',
+        typeQuery: '25 gram 22 ayar altın',
+        emanetIslemTipi: 'emanet-birak',
+        // amount intentionally omitted to test fallback enrichment
+      },
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'act_fallback_25',
+      userMessage: "Ahmet'e 25 gram 22 ayar altın emanet ekle.",
+    });
+
+    expect(preview.kind).toBe('needs_confirmation');
+    expect(preview.message).toContain('25,00 gram');
+    expect(preview.message).toContain('22 Ayar Altın');
+    expect(preview.pendingAction?.payload.miktar).toBe(25);
+  });
+
+  it('supports multi-turn pending draft completion when user replies with missing amount', () => {
+    const snapshot = createSampleSnapshot();
+    const draft = {
+      intent: 'mutate_emanet' as const,
+      customerQuery: 'Ahmet',
+      typeQuery: '22 ayar altın',
+      emanetIslemTipi: 'emanet-birak' as const,
+    };
+    const merged = mergePendingDraftWithIntent(
+      draft,
+      { intent: 'unknown' },
+      '25 gram',
+    );
+    const preview = evaluateKatipIntent({
+      intent: merged,
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'act_multiturn_1',
+      userMessage: '25 gram',
+    });
+
+    expect(preview.kind).toBe('needs_confirmation');
+    expect(preview.pendingAction?.payload.miktar).toBe(25);
+  });
+
+  it('handles conversational chat_response, transaction update, and analytics queries', () => {
+    const snapshot = createSampleSnapshot();
+
+    const chatRes = evaluateKatipIntent({
+      intent: {
+        intent: 'chat_response',
+        assistantReply: 'Merhaba! Size emanet, borç ve raporlarda yardımcı olabilirim.',
+      },
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'act_chat_1',
+    });
+    expect(chatRes.kind).toBe('query_result');
+    expect(chatRes.message).toContain('Merhaba');
+
+    const updateRes = evaluateKatipIntent({
+      intent: {
+        intent: 'mutate_transaction_update',
+        customerQuery: 'Ahmet',
+        categoryFilter: 'emanet',
+        transactionUpdate: { amount: 15, note: 'Düzeltildi' },
+      },
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'act_tx_upd_1',
+    });
+    expect(updateRes.kind).toBe('needs_confirmation');
+    expect(updateRes.message).toContain('15,00 gram');
+
+    const analyticsRes = evaluateKatipIntent({
+      intent: {
+        intent: 'query_analytics',
+        analyticsMetric: 'top_emanet',
+        limit: 3,
+      },
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'act_analytics_1',
+    });
+    expect(analyticsRes.kind).toBe('query_result');
+    expect(analyticsRes.message).toContain('Ahmet Yılmaz');
   });
 });
