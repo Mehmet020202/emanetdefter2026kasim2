@@ -410,6 +410,7 @@ export class KatipCoordinatorDO {
             });
             const transcript = await transcribeKatipAudioWithGemini({
               apiKey: this.env.GEMINI_API_KEY,
+              model: this.env.GEMINI_MODEL,
               baseUrl: this.env.GEMINI_API_BASE_URL,
               audioBase64: downloaded.audioBase64,
               mimeType: downloaded.mimeType,

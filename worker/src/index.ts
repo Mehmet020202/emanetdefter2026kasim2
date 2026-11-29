@@ -1,7 +1,7 @@
 import { KatipCoordinatorDO, type WorkerEnv } from './durableObject';
 import { getSafeKatipErrorMessage } from './errors';
 import { AuthVerificationError, resolveVerifiedUid } from './firebaseAuth';
-import { DEFAULT_GEMINI_MODEL } from './geminiClient';
+import { resolveGeminiModel } from './geminiClient';
 import { DEFAULT_GOOGLE_JWKS_URL, GoogleJwksVerifier } from './jwksClient';
 import type { LedgerCommand } from './ledgerContract';
 import {
@@ -217,7 +217,7 @@ export default {
           ok: true,
           service: 'katip-coordinator-worker',
           stage: 2,
-          geminiModel: (env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim(),
+          geminiModel: resolveGeminiModel(env.GEMINI_MODEL),
         },
         200,
         corsHeaders,

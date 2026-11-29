@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_GEMINI_MODEL,
   GeminiClientError,
   parseKatipIntentWithGemini,
+  resolveGeminiModel,
   transcribeKatipAudioWithGemini,
 } from '../geminiClient';
 import type { FetchLike } from '../rtdbRestClient';
@@ -25,6 +27,45 @@ const baseParams = {
   activeTypes: [{ isim: 'Has Altın', takipSekli: 'gram' as const, sembol: 'Au' }],
   nowIso: '2026-11-29T09:00:00.000Z',
 };
+
+describe('Gemini model selection', () => {
+  it('normalizes missing, blank, prefixed, and legacy values to Gemini 3.5 Flash-Lite', () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(resolveGeminiModel()).toBe(DEFAULT_GEMINI_MODEL);
+    expect(resolveGeminiModel('   ')).toBe(DEFAULT_GEMINI_MODEL);
+    expect(resolveGeminiModel(' models/gemini-3.5-flash-lite ')).toBe(DEFAULT_GEMINI_MODEL);
+    expect(resolveGeminiModel('gemini-3.1-flash-lite')).toBe(DEFAULT_GEMINI_MODEL);
+  });
+
+  it('uses the same target model for intent and audio requests', async () => {
+    const requestedUrls: string[] = [];
+    const intentFetch = geminiFetch({ intent: 'unknown' });
+    await parseKatipIntentWithGemini({
+      ...baseParams,
+      model: 'gemini-3.1-flash-lite',
+      fetchFn: async (input, init) => {
+        requestedUrls.push(String(input));
+        return intentFetch(input, init);
+      },
+    });
+
+    const audioFetch = geminiFetch('Ahmet Yılmaz bakiyesi');
+    await transcribeKatipAudioWithGemini({
+      apiKey: 'server-secret',
+      audioBase64: 'T0dH',
+      mimeType: 'audio/ogg',
+      fetchFn: async (input, init) => {
+        requestedUrls.push(String(input));
+        return audioFetch(input, init);
+      },
+    });
+
+    expect(requestedUrls).toEqual([
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+    ]);
+  });
+});
 
 describe('Gemini intent runtime validation and safe failures', () => {
   it('maps invalid or prompt-injected intent values to unknown instead of a mutation', async () => {

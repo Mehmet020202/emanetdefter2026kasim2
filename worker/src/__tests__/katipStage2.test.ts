@@ -305,6 +305,7 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
     let rtdbState: Record<string, Record<string, unknown>> = {};
     let sentTelegramMessages: Array<{ method: string; payload: Record<string, unknown> }> = [];
     let geminiRequests: Array<Record<string, unknown>> = [];
+    let geminiRequestPaths: string[] = [];
     let exchangedCustomTokens: string[] = [];
     let simulateNextEmanetPutSlow = false;
 
@@ -428,10 +429,11 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
               systemInstruction?: { parts?: Array<{ text?: string }> };
             };
             geminiRequests.push(reqJson);
+            geminiRequestPaths.push(reqUrl.pathname);
 
-            if (reqUrl.pathname.includes('transcribe')) {
-              const inlineData = reqJson.contents?.[0]?.parts?.find((p) => p.inlineData)?.inlineData;
-              if (!inlineData?.data) {
+            const inlineData = reqJson.contents?.[0]?.parts?.find((p) => p.inlineData)?.inlineData;
+            if (inlineData) {
+              if (!inlineData.data) {
                 return sendJson(400, { error: { message: 'Missing audio inlineData' } });
               }
               const decodedMarker = Buffer.from(inlineData.data, 'base64').toString('utf8');
@@ -994,7 +996,7 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
       }, 0);
       expect(finalTotal).toBe(50);
 
-      // 6. Voice message: download -> Gemini gemini-3.5-transcribe -> KÂTİP confirmation keyboard -> callback confirm!
+      // 6. Voice message: download -> Gemini 3.5 Flash-Lite -> KÂTİP confirmation keyboard -> callback confirm!
       const totalBeforeVoice = Object.values(rtdbState.emanets).reduce<number>((sum, rawRec) => {
         const rec = rawRec as Record<string, unknown>;
         const amt = Number(rec.miktar);
@@ -1019,6 +1021,10 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
         }),
       });
       expect(voiceRes.status).toBe(200);
+      expect(geminiRequestPaths.slice(-2)).toEqual([
+        '/gemini/models/gemini-3.5-flash-lite:generateContent',
+        '/gemini/models/gemini-3.5-flash-lite:generateContent',
+      ]);
       const voiceReply = sentTelegramMessages[sentTelegramMessages.length - 1];
       expect(String(voiceReply.payload.text)).toContain('Algılanan komut');
       expect(String(voiceReply.payload.text)).toContain('15');

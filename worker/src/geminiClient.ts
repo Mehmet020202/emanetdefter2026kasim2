@@ -11,6 +11,15 @@ import type { FetchLike } from './rtdbRestClient';
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const LEGACY_GEMINI_MODELS = new Set(['gemini-3.1-flash-lite']);
+
+export function resolveGeminiModel(model?: string): string {
+  const normalized = (model || '').trim().replace(/^models\//i, '');
+  if (!normalized || LEGACY_GEMINI_MODELS.has(normalized.toLowerCase())) {
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return normalized;
+}
 
 export class GeminiClientError extends Error {
   public readonly statusCode: number;
@@ -292,7 +301,7 @@ export async function parseKatipIntentWithGemini(
     throw new GeminiClientError('Komut metni boş olamaz.', 400);
   }
 
-  const model = (params.model || DEFAULT_GEMINI_MODEL).trim();
+  const model = resolveGeminiModel(params.model);
   const baseUrl = (params.baseUrl || DEFAULT_GEMINI_API_BASE_URL).trim().replace(/\/+$/g, '');
   const fetchFn = params.fetchFn ?? fetch;
   const nowIso = params.nowIso ?? new Date().toISOString();
@@ -383,7 +392,7 @@ export async function parseKatipIntentWithGemini(
   return sanitizeGeminiIntent(parsed);
 }
 
-export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = DEFAULT_GEMINI_MODEL;
 
 export interface TranscribeAudioWithGeminiParams {
   apiKey: string;
@@ -407,7 +416,7 @@ export async function transcribeKatipAudioWithGemini(
     throw new GeminiClientError('Ses verisi boş olamaz.', 400);
   }
 
-  const model = (params.model || DEFAULT_GEMINI_TRANSCRIBE_MODEL).trim();
+  const model = resolveGeminiModel(params.model);
   const baseUrl = (params.baseUrl || DEFAULT_GEMINI_API_BASE_URL).trim().replace(/\/+$/g, '');
   const fetchFn = params.fetchFn ?? fetch;
 
