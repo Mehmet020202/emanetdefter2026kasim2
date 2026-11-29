@@ -1,7 +1,8 @@
-name = "katip"
+﻿name = "katip"
 main = "src/index.ts"
-compatibility_date = "2025-11-01"
+compatibility_date = "2026-11-27"
 workers_dev = true
+preview_urls = false
 
 [vars]
 FIREBASE_PROJECT_ID = "emanetdefteri"
@@ -17,3 +18,8 @@ class_name = "KatipCoordinatorDO"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["KatipCoordinatorDO"]
+[observability]
+enabled = true
+[observability.logs]
+enabled = true
+
