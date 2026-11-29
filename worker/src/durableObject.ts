@@ -285,6 +285,10 @@ export class KatipCoordinatorDO {
 
       return jsonResponse({ ok: false, message: 'Bilinmeyen DO uç noktası.' }, 404);
     } catch (err) {
+      console.error(
+        '[KatipCoordinatorDO] Request error:',
+        err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+      );
       const message = getSafeKatipErrorMessage(err, 'KÂTİP işlemi şu anda tamamlanamadı. Lütfen tekrar deneyin.');
       return jsonResponse({ ok: false, kind: 'error', message }, 500);
     }
