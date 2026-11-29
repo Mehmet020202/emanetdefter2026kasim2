@@ -61,11 +61,15 @@ export class FirebaseRtdbRestClient implements RtdbAdapter {
     });
 
     if (!response.ok) {
-      const text = await response.text().catch(() => '');
-      throw new RtdbRestError(
-        `Firebase RTDB ${method} ${path} başarısız (${response.status}): ${text}`,
-        response.status,
-      );
+      let message = 'Firebase veritabanı isteği reddedildi.';
+      if (response.status === 401 || response.status === 403) {
+        message = 'Firebase yetkilendirmesi reddedildi. Lütfen tekrar giriş yapın.';
+      } else if (response.status === 429) {
+        message = 'Firebase şu anda yoğun. Lütfen biraz sonra tekrar deneyin.';
+      } else if (response.status >= 500) {
+        message = 'Firebase veritabanına şu anda ulaşılamıyor. Lütfen daha sonra tekrar deneyin.';
+      }
+      throw new RtdbRestError(message, response.status);
     }
 
     const text = await response.text();

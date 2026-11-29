@@ -30,25 +30,39 @@ export interface LedgerSnapshot {
 
 export type KatipSource = 'web' | 'telegram';
 
-export type KatipIntentType =
-  | 'query_customer_balance'
-  | 'query_customer_details'
-  | 'query_customer_search'
-  | 'query_customer_transactions'
-  | 'query_customer_report'
-  | 'query_date_transactions'
-  | 'query_type_balance'
-  | 'query_type_info'
-  | 'query_emanet_report'
-  | 'query_debt_report'
-  | 'query_general_balance_report'
-  | 'statement_request'
-  | 'mutate_emanet'
-  | 'mutate_debt'
-  | 'mutate_customer_add'
-  | 'mutate_customer_update'
-  | 'mutate_type_add'
-  | 'mutate_type_update';
+export const KATIP_INTENT_VALUES = [
+  'query_customer_balance',
+  'query_customer_details',
+  'query_customer_search',
+  'query_customer_transactions',
+  'query_customer_report',
+  'query_date_transactions',
+  'query_daily_summary',
+  'query_type_balance',
+  'query_type_info',
+  'query_emanet_report',
+  'query_debt_report',
+  'query_general_balance_report',
+  'query_debtor_list',
+  'query_latest_emanet',
+  'statement_request',
+  'unknown',
+  'clarification_needed',
+  'mutate_emanet',
+  'mutate_debt',
+  'mutate_customer_add',
+  'mutate_customer_update',
+  'mutate_type_add',
+  'mutate_type_update',
+] as const;
+
+export type KatipIntentType = (typeof KATIP_INTENT_VALUES)[number];
+
+const KATIP_INTENT_SET: ReadonlySet<string> = new Set(KATIP_INTENT_VALUES);
+
+export function isKatipIntentType(value: unknown): value is KatipIntentType {
+  return typeof value === 'string' && KATIP_INTENT_SET.has(value);
+}
 
 export type DateRangePreset = 'today' | 'this_week' | 'this_month' | 'all' | 'custom';
 
@@ -61,6 +75,8 @@ export interface KatipDateFilter {
 export interface ParsedKatipIntent {
   intent: KatipIntentType;
   customerQuery?: string;
+  /** Server-resolved customer ID. Never accepted from Gemini output. */
+  customerId?: string;
   typeQuery?: string;
   categoryFilter?: 'all' | 'emanet' | 'borc';
   emanetIslemTipi?: EmanetIslemTipi;
@@ -100,6 +116,16 @@ export interface ParsedKatipIntent {
     aciklama?: string;
   };
 }
+
+export interface KatipConversationContext {
+  source: KatipSource;
+  conversationId: string;
+  activeCustomerId?: string;
+  lastIntent?: KatipIntentType;
+  updatedAt: number;
+}
+
+export type KatipConversationContextInput = Omit<KatipConversationContext, 'updatedAt'>;
 
 export interface KatipPreviewResult {
   kind: 'query_result' | 'needs_confirmation' | 'clarification_needed' | 'validation_error';

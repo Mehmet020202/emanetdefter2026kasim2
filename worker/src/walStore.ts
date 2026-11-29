@@ -1,4 +1,7 @@
 import type {
+  KatipConversationContext,
+  KatipConversationContextInput,
+  KatipSource,
   PendingActionInput,
   PendingActionStatus,
   SqlStorageLike,
@@ -9,6 +12,13 @@ import type {
   WalEntry,
   WalStatus,
 } from './types';
+import { isKatipIntentType } from './types';
+
+export const KATIP_CONVERSATION_TTL_MS = 30 * 60 * 1000;
+
+function conversationKey(uid: string, source: KatipSource, conversationId: string): string {
+  return JSON.stringify([uid, source, conversationId]);
+}
 
 export interface WalStore {
   initSchema(): void;
@@ -36,6 +46,19 @@ export interface WalStore {
 
   getTelegramUpdate(updateId: number): TelegramUpdateRecord | null;
   upsertTelegramUpdate(record: TelegramUpdateRecord): void;
+
+  getConversationContext(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    now?: number,
+    ttlMs?: number,
+  ): KatipConversationContext | null;
+  saveConversationContext(
+    uid: string,
+    input: KatipConversationContextInput,
+    now?: number,
+  ): void;
 }
 
 /**
@@ -107,6 +130,17 @@ export class SqliteWalStore implements WalStore {
         error_message TEXT,
         retryable INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS katip_conversations (
+        conversation_key TEXT PRIMARY KEY,
+        uid TEXT NOT NULL,
+        source TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        active_customer_id TEXT,
+        last_intent TEXT,
         updated_at INTEGER NOT NULL
       );
     `);
@@ -277,6 +311,57 @@ export class SqliteWalStore implements WalStore {
     };
   }
 
+  public getConversationContext(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    now = Date.now(),
+    ttlMs = KATIP_CONVERSATION_TTL_MS,
+  ): KatipConversationContext | null {
+    const key = conversationKey(uid, source, conversationId);
+    const row = this.sql
+      .exec<Record<string, unknown>>(
+        'SELECT * FROM katip_conversations WHERE conversation_key = ?',
+        key,
+      )
+      .toArray()[0];
+    if (!row) return null;
+
+    const updatedAt = Number(row.updated_at);
+    if (!Number.isFinite(updatedAt) || now - updatedAt >= ttlMs) {
+      this.sql.exec('DELETE FROM katip_conversations WHERE conversation_key = ?', key);
+      return null;
+    }
+
+    const lastIntent = row.last_intent;
+    return {
+      source,
+      conversationId,
+      activeCustomerId: row.active_customer_id ? String(row.active_customer_id) : undefined,
+      lastIntent: isKatipIntentType(lastIntent) ? lastIntent : undefined,
+      updatedAt,
+    };
+  }
+
+  public saveConversationContext(
+    uid: string,
+    input: KatipConversationContextInput,
+    now = Date.now(),
+  ): void {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO katip_conversations (
+        conversation_key, uid, source, conversation_id, active_customer_id, last_intent, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      conversationKey(uid, input.source, input.conversationId),
+      uid,
+      input.source,
+      input.conversationId,
+      input.activeCustomerId ?? null,
+      input.lastIntent ?? null,
+      now,
+    );
+  }
+
   public getTelegramUpdate(updateId: number): TelegramUpdateRecord | null {
     const row = this.sql
       .exec<Record<string, unknown>>('SELECT * FROM telegram_updates WHERE update_id = ?', updateId)
@@ -330,6 +415,7 @@ export class InMemoryWalBacking {
   public readonly pendingActions = new Map<string, StoredPendingAction>();
   public readonly walEntries = new Map<string, WalEntry>();
   public readonly telegramUpdates = new Map<number, TelegramUpdateRecord>();
+  public readonly conversationContexts = new Map<string, KatipConversationContext>();
 }
 
 export class InMemoryWalStore implements WalStore {
@@ -436,6 +522,41 @@ export class InMemoryWalStore implements WalStore {
     }
     active.sort((a, b) => a.createdAt - b.createdAt);
     return active;
+  }
+
+  public getConversationContext(
+    uid: string,
+    source: KatipSource,
+    conversationId: string,
+    now = Date.now(),
+    ttlMs = KATIP_CONVERSATION_TTL_MS,
+  ): KatipConversationContext | null {
+    const key = conversationKey(uid, source, conversationId);
+    const found = this.backing.conversationContexts.get(key);
+    if (!found) return null;
+    if (now - found.updatedAt >= ttlMs) {
+      this.backing.conversationContexts.delete(key);
+      return null;
+    }
+    return { ...found };
+  }
+
+  public saveConversationContext(
+    uid: string,
+    input: KatipConversationContextInput,
+    now = Date.now(),
+  ): void {
+    const stored: KatipConversationContext = {
+      source: input.source,
+      conversationId: input.conversationId,
+      activeCustomerId: input.activeCustomerId,
+      lastIntent: input.lastIntent,
+      updatedAt: now,
+    };
+    this.backing.conversationContexts.set(
+      conversationKey(uid, input.source, input.conversationId),
+      stored,
+    );
   }
 
   public getTelegramUpdate(updateId: number): TelegramUpdateRecord | null {

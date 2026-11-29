@@ -28,6 +28,7 @@ import {
   executeLedgerCommand,
   getLedgerEndpointForCommand,
   KatipClientError,
+  resolveKatipCancellationState,
   sendKatipMessage,
   type KatipClientOptions,
 } from '../katipClient';
@@ -402,6 +403,7 @@ function createStage3WorkerHarness(dbPath: string, expectedToken = 'valid-fireba
         kind: outcome.ok ? 'cancelled' : 'validation_error',
         message: outcome.message,
         actionId,
+        details: { status: outcome.status, idempotentReplay: outcome.idempotentReplay },
       };
       return new Response(JSON.stringify(response), {
         status: outcome.ok ? 200 : 400,
@@ -1105,7 +1107,12 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     expect(ambiguousCustomer.message).toContain('Ahmet Demir');
 
     const missingAmount = evaluateKatipIntent({
-      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet Yılmaz', typeQuery: 'Has Altın' },
+      intent: {
+        intent: 'mutate_emanet',
+        customerQuery: 'Ahmet Yılmaz',
+        typeQuery: 'Has Altın',
+        emanetIslemTipi: 'emanet-birak',
+      },
       snapshot: snap,
       uid: 'u1',
       source: 'web',
@@ -1119,6 +1126,7 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
         intent: 'mutate_debt',
         customerQuery: 'Ahmet Yılmaz',
         typeQuery: 'Has Altın',
+        borcIslemTipi: 'borc-ver',
         amount: 0,
       },
       snapshot: snap,
@@ -1129,7 +1137,12 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     expect(invalidZeroAmount.kind).toBe('validation_error');
 
     const missingType = evaluateKatipIntent({
-      intent: { intent: 'mutate_debt', customerQuery: 'Ahmet Yılmaz', amount: 5 },
+      intent: {
+        intent: 'mutate_debt',
+        customerQuery: 'Ahmet Yılmaz',
+        borcIslemTipi: 'borc-ver',
+        amount: 5,
+      },
       snapshot: snap,
       uid: 'u1',
       source: 'web',
@@ -1137,6 +1150,100 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     });
     expect(missingType.kind).toBe('clarification_needed');
     expect(missingType.message).toContain('Has Altın');
+  });
+
+  it('İstemci ağ, yetki ve sunucu hatalarında iç hata ayrıntılarını sızdırmaz ve iptal durumunu doğru yansıtır', async () => {
+    const internalDetail = 'INTERNAL_SECRET_AND_UPSTREAM_BODY';
+    const baseOptions: KatipClientOptions = {
+      baseUrl: 'https://katip-errors.local',
+      getIdToken: async () => 'valid-token',
+    };
+
+    await expect(
+      sendKatipMessage('Ahmet bakiyesi', {
+        ...baseOptions,
+        fetchFn: async () => {
+          throw new Error(internalDetail);
+        },
+      }),
+    ).rejects.toMatchObject({
+      name: 'KatipClientError',
+      statusCode: 503,
+      message: expect.not.stringContaining(internalDetail),
+    });
+
+    await expect(
+      confirmKatipAction('act_1', {
+        ...baseOptions,
+        fetchFn: async () =>
+          new Response(JSON.stringify({ ok: false, message: internalDetail }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 500,
+      message: expect.not.stringContaining(internalDetail),
+    });
+
+    await expect(
+      cancelKatipAction('act_1', {
+        ...baseOptions,
+        fetchFn: async () => new Response('not-json', { status: 200 }),
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 200,
+      message: expect.not.stringContaining('not-json'),
+    });
+
+    await expect(
+      sendKatipMessage('Ahmet bakiyesi', {
+        ...baseOptions,
+        fetchFn: async () =>
+          new Response(JSON.stringify({ ok: false, message: internalDetail }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 403,
+      message: expect.not.stringContaining(internalDetail),
+    });
+
+    await expect(
+      sendKatipMessage('Ahmet bakiyesi', {
+        ...baseOptions,
+        getIdToken: async () => {
+          throw new Error(internalDetail);
+        },
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 401,
+      message: expect.not.stringContaining(internalDetail),
+    });
+
+    expect(
+      resolveKatipCancellationState({
+        ok: true,
+        kind: 'cancelled',
+        message: 'İptal edildi.',
+      }),
+    ).toBe('cancelled');
+    expect(
+      resolveKatipCancellationState({
+        ok: false,
+        kind: 'validation_error',
+        message: 'Bu işlem zaten tamamlandı.',
+        details: { status: 'completed' },
+      }),
+    ).toBe('completed');
+    expect(
+      resolveKatipCancellationState({
+        ok: false,
+        kind: 'validation_error',
+        message: 'İptal edilecek işlem bulunamadı.',
+      }),
+    ).toBe('failed');
   });
 
   it('VITE_KATIP_WORKER_URL eksik olduğunda tüm yazmalar fail-closed reddedilir ve DataContext doğrudan Firebase yazma fallback içermez', async () => {
@@ -1229,6 +1336,40 @@ describe('AŞAMA 3 — Web Manuel İşlemler (/api/ledger/*), KÂTİP Asistan ve
     expect(finals).toEqual(['Ahmet borç 5 gram ekle']);
     expect(errors).toEqual([]);
     expect(endCount).toBe(1);
+  });
+
+  it('ses oturumu iptal edildiğinde tamamlanmamış ara metni komut olarak göndermez', () => {
+    const finals: string[] = [];
+
+    class AbortableSpeechRecognition implements BrowserSpeechRecognitionInstance {
+      lang = '';
+      continuous = false;
+      interimResults = true;
+      onresult: ((e: BrowserSpeechRecognitionResultEvent) => void) | null = null;
+      onerror: ((e: BrowserSpeechRecognitionErrorEvent) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {
+        this.onresult?.({
+          resultIndex: 0,
+          results: [{ isFinal: false, 0: { transcript: 'Ahmet borç 5 gram ekle' } }],
+        });
+      }
+      stop() {}
+      abort() {
+        this.onend?.();
+      }
+    }
+
+    const session = startTurkishVoiceRecognition(
+      {
+        onFinal: (text) => finals.push(text),
+        onError: () => {},
+      },
+      AbortableSpeechRecognition,
+    );
+
+    session.abort();
+    expect(finals).toEqual([]);
   });
 
   it('pendingMutations ağ hatası/yenileme sonrasında aynı clientMutationId değerini korur, form değişince yeniler', () => {

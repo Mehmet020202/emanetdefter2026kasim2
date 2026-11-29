@@ -12,6 +12,7 @@ import {
   validateDebtPaymentAmount,
   validateReturnAmount,
 } from '../../src/lib/validators';
+import { getSafeKatipErrorMessage, KatipPublicError } from './errors';
 import { validateActionAgainstLiveSnapshot } from './katipCore';
 import type { LedgerCommand, LedgerCommandResult } from './ledgerContract';
 import type {
@@ -29,15 +30,15 @@ import type {
 } from './types';
 import { SqliteWalStore, type WalStore } from './walStore';
 
-export class StaleEpochError extends Error {
-  constructor(message = 'Eski işlem dönemi (fencing epoch) geçersiz kılındı.') {
+export class StaleEpochError extends KatipPublicError {
+  constructor(message = 'İşlem güncelliğini yitirdi. Lütfen komutu yeniden verin.') {
     super(message);
     this.name = 'StaleEpochError';
   }
 }
 
-export class UncertainWriteBarrierError extends Error {
-  constructor(message = 'Önceki belirsiz yazım henüz kesinleşmediği için yeni işlem bekletildi.') {
+export class UncertainWriteBarrierError extends KatipPublicError {
+  constructor(message = 'Önceki belirsiz yazım henüz kesinleşmediği için yeni işlem bekletildi. Lütfen biraz sonra tekrar deneyin.') {
     super(message);
     this.name = 'UncertainWriteBarrierError';
   }
@@ -134,19 +135,17 @@ export class KatipCoordinator {
     const currentEpoch = this.wal.getCurrentFencingEpoch();
     const entry = this.wal.getWalEntry(actionId);
     if (!entry) {
-      throw new StaleEpochError(`WAL kaydı bulunamadı (${actionId}).`);
+      throw new StaleEpochError('İşlem kaydı bulunamadı. Lütfen komutu yeniden verin.');
     }
     if (entry.epoch !== expectedEpoch || currentEpoch !== expectedEpoch) {
-      throw new StaleEpochError(
-        `Eski epoch reddedildi (beklenen=${expectedEpoch}, güncel=${currentEpoch}).`,
-      );
+      throw new StaleEpochError();
     }
     if (
       entry.status === 'ABORTED_REVOKED' ||
       entry.status === 'FAILED' ||
       entry.status === 'COMPLETED'
     ) {
-      throw new StaleEpochError(`İşlem artık aktif yazım aşamasında değil (${entry.status}).`);
+      throw new StaleEpochError('Bu işlem artık aktif yazım aşamasında değil.');
     }
   }
 
@@ -191,11 +190,7 @@ export class KatipCoordinator {
             controller.signal,
           );
         } catch (err) {
-          throw new UncertainWriteBarrierError(
-            `Belirsiz işlem (${entry.actionId}) iptal bariyeri Firebase'e yazılamadığı için yeni işlem bekletildi: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
+          throw new UncertainWriteBarrierError();
         }
 
         // Step 2: Only AFTER katipRevoked = true succeeded, check whether the old write
@@ -284,6 +279,7 @@ export class KatipCoordinator {
     task: (
       snapshot: LedgerSnapshot,
       inLock: { registerPendingAction: (input: PendingActionInput) => void },
+      signal: AbortSignal,
     ) => Promise<T> | T,
   ): Promise<T> {
     return this.enqueueExclusive(async () => {
@@ -293,14 +289,18 @@ export class KatipCoordinator {
       try {
         const authToken = await this.getAuthToken(this.uid, controller.signal);
         const snapshot = await this.rtdb.fetchSnapshot(this.uid, authToken, controller.signal);
-        return await task(snapshot, {
-          registerPendingAction: (input: PendingActionInput) => {
-            if (input.uid !== this.uid) {
-              throw new Error('Pending action UID uyuşmazlığı.');
-            }
-            this.wal.savePendingAction(input, this.nowFn());
+        return await task(
+          snapshot,
+          {
+            registerPendingAction: (input: PendingActionInput) => {
+              if (input.uid !== this.uid) {
+                throw new Error('Pending action UID uyuşmazlığı.');
+              }
+              this.wal.savePendingAction(input, this.nowFn());
+            },
           },
-        });
+          controller.signal,
+        );
       } finally {
         clearTimeout(timer);
       }
@@ -374,7 +374,7 @@ export class KatipCoordinator {
             ok: false,
             status: 'aborted_revoked',
             epoch: existingWal.epoch,
-            message: existingWal.errorMessage || 'Bu işlem zaman aşımı bariyeri ile durdurulmuş.',
+            message: 'Bu işlem zaman aşımı bariyeri ile durdurulmuş. Lütfen tekrar deneyin.',
           };
         }
       }
@@ -504,8 +504,7 @@ export class KatipCoordinator {
             status: 'aborted_revoked',
             epoch,
             message:
-              settled?.errorMessage ||
-              'Yazım zaman aşımına uğradı ve iptal bariyeriyle güvenle durduruldu.',
+              'Yazım zaman aşımına uğradı ve iptal bariyeriyle güvenle durduruldu. Lütfen tekrar deneyin.',
           };
         }
 
@@ -553,7 +552,12 @@ export class KatipCoordinator {
         }
         const msg = err instanceof Error ? err.message : String(err);
         this.wal.updateWalStatus(actionId, 'FAILED', msg, this.nowFn());
-        return { ok: false, status: 'rejected', epoch, message: msg };
+        return {
+          ok: false,
+          status: 'rejected',
+          epoch,
+          message: getSafeKatipErrorMessage(err),
+        };
       } finally {
         clearTimeout(timer);
       }
@@ -562,11 +566,21 @@ export class KatipCoordinator {
 
   public async cancelPendingAction(actionId: string): Promise<ConfirmActionOutcome> {
     return this.enqueueExclusive(async () => {
+      try {
+        await this.reconcileUncertainTransactions();
+      } catch (err) {
+        if (err instanceof UncertainWriteBarrierError) {
+          return { ok: false, status: 'barrier_blocked', message: err.message };
+        }
+        throw err;
+      }
+
       const pending = this.wal.getPendingAction(actionId);
       if (!pending) {
         return { ok: false, status: 'rejected', message: 'İptal edilecek bekleyen işlem bulunamadı.' };
       }
-      if (pending.status === 'completed') {
+      const wal = this.wal.getWalEntry(actionId);
+      if (pending.status === 'completed' || wal?.status === 'COMPLETED') {
         return {
           ok: false,
           status: 'completed',
@@ -575,6 +589,25 @@ export class KatipCoordinator {
       }
       if (pending.status === 'cancelled') {
         return { ok: true, idempotentReplay: true, status: 'cancelled', message: 'İşlem zaten iptal edilmişti.' };
+      }
+      if (pending.status === 'failed') {
+        return { ok: false, status: 'rejected', message: 'Bu işlem başarısız olarak sonlandı; iptal edilemez.' };
+      }
+      if (pending.status === 'expired' || this.nowFn() > pending.expiresAt) {
+        this.wal.updatePendingActionStatus(actionId, 'expired', 'Onay süresi doldu.', this.nowFn());
+        return { ok: false, status: 'expired', message: 'Bu işlemin onay süresi dolmuş; iptal edilemez.' };
+      }
+      if (
+        pending.status === 'processing' &&
+        wal &&
+        wal.status !== 'VALIDATING' &&
+        wal.status !== 'FAILED'
+      ) {
+        return {
+          ok: false,
+          status: 'barrier_blocked',
+          message: 'İşlem durumu henüz kesinleşmediği için iptal bekletildi. Lütfen biraz sonra tekrar deneyin.',
+        };
       }
       this.wal.updatePendingActionStatus(actionId, 'cancelled', 'Kullanıcı tarafından iptal edildi.', this.nowFn());
       return { ok: true, status: 'cancelled', message: 'İşlem iptal edildi, hiçbir kayıt yapılmadı.' };
@@ -612,7 +645,7 @@ export class KatipCoordinator {
         return {
           ok: false,
           status: 'aborted_revoked',
-          message: existingWal.errorMessage || 'Bu işlem zaman aşımı bariyeri ile iptal edilmiş.',
+          message: 'Bu işlem zaman aşımı bariyeri ile iptal edilmiş. Lütfen tekrar deneyin.',
         };
       }
 
@@ -700,7 +733,7 @@ export class KatipCoordinator {
             const targetId = String(payload.id || pending.musteriId || '');
             const liveCust = snapshot.customers.find((c) => c.id === targetId);
             if (!liveCust) {
-              throw new Error('Güncellenecek müşteri bulunamadı.');
+              throw new KatipPublicError('Güncellenecek müşteri bulunamadı.');
             }
             const mergedCustomer: Customer = {
               ...liveCust,
@@ -723,7 +756,7 @@ export class KatipCoordinator {
             const targetId = String(payload.id || pending.musteriId || '');
             const liveType = snapshot.emanetTypes.find((t) => t.id === targetId);
             if (!liveType) {
-              throw new Error('Güncellenecek emanet/altın türü bulunamadı.');
+              throw new KatipPublicError('Güncellenecek emanet/altın türü bulunamadı.');
             }
             const mergedType: EmanetType = {
               ...liveType,
@@ -810,8 +843,7 @@ export class KatipCoordinator {
             status: 'aborted_revoked',
             epoch,
             message:
-              settled?.errorMessage ||
-              'Yazım zaman aşımına uğradı ve iptal bariyeriyle güvenle durduruldu.',
+              'Yazım zaman aşımına uğradı ve iptal bariyeriyle güvenle durduruldu. Lütfen tekrar deneyin.',
           };
         }
 
@@ -870,14 +902,44 @@ export class KatipCoordinator {
             message: err.message,
           };
         }
+        const currentWal = this.wal.getWalEntry(actionId);
+        if (currentWal?.status === 'RECORD_WRITTEN' || currentWal?.status === 'LOGGED') {
+          try {
+            await this.reconcileSingleEntry(currentWal);
+            const settled = this.wal.getWalEntry(actionId);
+            if (settled?.status === 'COMPLETED') {
+              return {
+                ok: true,
+                status: 'completed',
+                recordId: pending.deterministicRecordId,
+                epoch,
+                message: 'İşlem doğrulandı ve güvenle kaydedildi.',
+              };
+            }
+          } catch {
+            // Keep RECORD_WRITTEN/LOGGED intact so the next queued operation can reconcile it.
+          }
+          return {
+            ok: false,
+            status: 'barrier_blocked',
+            epoch,
+            message:
+              'Finansal kayıt yazıldı ancak son doğrulama henüz tamamlanamadı. Lütfen işlem durumu kontrol edilirken tekrar deneyin.',
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.wal.updateWalStatus(actionId, 'FAILED', msg, this.nowFn());
-        this.wal.updatePendingActionStatus(actionId, 'failed', msg, this.nowFn());
+        this.wal.updatePendingActionStatus(
+          actionId,
+          'failed',
+          getSafeKatipErrorMessage(err),
+          this.nowFn(),
+        );
         return {
           ok: false,
           status: 'rejected',
           epoch,
-          message: msg,
+          message: getSafeKatipErrorMessage(err),
         };
       } finally {
         clearTimeout(timer);

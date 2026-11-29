@@ -108,10 +108,11 @@ export function startTurkishVoiceRecognition(
   let deliveredFinal = false;
   let hadError = false;
   let intentionallyStopped = false;
+  let aborted = false;
   let ended = false;
 
   recognition.onresult = (event) => {
-    if (ended || deliveredFinal) return;
+    if (ended || deliveredFinal || aborted) return;
     let interim = '';
     const nextFinalParts: string[] = [];
     for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -140,7 +141,7 @@ export function startTurkishVoiceRecognition(
   };
 
   recognition.onerror = (event) => {
-    if (ended) return;
+    if (ended || aborted) return;
     if (intentionallyStopped && event.error === 'aborted') {
       return;
     }
@@ -151,7 +152,8 @@ export function startTurkishVoiceRecognition(
   recognition.onend = () => {
     if (ended) return;
     ended = true;
-    const candidate = finalizedText || (!hadError && intentionallyStopped ? lastInterimText : '');
+    const candidate =
+      finalizedText || (!hadError && intentionallyStopped && !aborted ? lastInterimText : '');
     if (candidate && !deliveredFinal) {
       deliveredFinal = true;
       callbacks.onFinal(candidate);
@@ -171,6 +173,7 @@ export function startTurkishVoiceRecognition(
       }
     },
     abort: () => {
+      aborted = true;
       intentionallyStopped = true;
       try {
         if (recognition.abort) recognition.abort();

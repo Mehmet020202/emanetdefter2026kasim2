@@ -1,4 +1,5 @@
 import { KatipCoordinatorDO, type WorkerEnv } from './durableObject';
+import { getSafeKatipErrorMessage } from './errors';
 import { AuthVerificationError, resolveVerifiedUid } from './firebaseAuth';
 import { DEFAULT_GEMINI_MODEL } from './geminiClient';
 import { DEFAULT_GOOGLE_JWKS_URL, GoogleJwksVerifier } from './jwksClient';
@@ -236,8 +237,8 @@ export default {
       try {
         update = await readJsonBody<TelegramUpdatePayload>(request);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Geçersiz JSON.';
-        return apiJson({ ok: false, error: msg }, 400);
+        const message = getSafeKatipErrorMessage(err, 'Geçersiz Telegram isteği.');
+        return apiJson({ ok: false, error: message }, 400);
       }
 
       if (typeof update.update_id !== 'number') {
@@ -266,10 +267,13 @@ export default {
         });
       } catch (err) {
         if (err instanceof AuthVerificationError) {
-          return apiJson({ ok: false, error: err.message }, err.statusCode);
+          return apiJson(
+            { ok: false, error: getSafeKatipErrorMessage(err) },
+            err.statusCode,
+          );
         }
         return apiJson(
-          { ok: false, error: err instanceof Error ? err.message : 'Telegram işleme hatası.' },
+          { ok: false, error: getSafeKatipErrorMessage(err, 'Telegram işleme hatası.') },
           500,
         );
       }
@@ -338,13 +342,17 @@ export default {
       return apiJson({ ok: false, message: 'Uç nokta bulunamadı.' }, 404, corsHeaders);
     } catch (err) {
       if (err instanceof AuthVerificationError) {
-        return apiJson({ ok: false, kind: 'error', message: err.message }, err.statusCode, corsHeaders);
+        return apiJson(
+          { ok: false, kind: 'error', message: getSafeKatipErrorMessage(err) },
+          err.statusCode,
+          corsHeaders,
+        );
       }
       return apiJson(
         {
           ok: false,
           kind: 'error',
-          message: err instanceof Error ? err.message : 'Beklenmeyen sunucu hatası.',
+          message: getSafeKatipErrorMessage(err, 'Beklenmeyen sunucu hatası.'),
         },
         500,
         corsHeaders,

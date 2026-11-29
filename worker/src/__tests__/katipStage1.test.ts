@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { calculateMusteriEmanetToplami } from '../../../src/lib/calculations.js';
 import { KatipCoordinator, StaleEpochError } from '../coordinator';
 import { base64UrlEncodeJson } from '../firebaseAuth';
-import { evaluateKatipIntent } from '../katipCore';
+import { applyKatipConversationContext, evaluateKatipIntent, resolveDateBounds } from '../katipCore';
 import { MockRtdbAdapter } from '../rtdbRuleSimulator';
 import type { LedgerSnapshot, SqlStorageLike } from '../types';
-import { InMemoryWalBacking, InMemoryWalStore, SqliteWalStore } from '../walStore';
+import { InMemoryWalBacking, InMemoryWalStore, KATIP_CONVERSATION_TTL_MS, SqliteWalStore } from '../walStore';
 
 function makeServerCoordinatorToken(uid: string): string {
   const h = base64UrlEncodeJson({ alg: 'RS256', typ: 'JWT' });
@@ -442,7 +442,7 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
 
     const res = await coordinator.confirmPendingAction('stale_act');
     expect(res.ok).toBe(false);
-    expect(res.message).toContain('Eski epoch reddedildi');
+    expect(res.message).toContain('İşlem güncelliğini yitirdi');
     expect(rtdb.putCallCount).toBe(0);
     expect(() => coordinator.assertActiveEpoch('stale_act', 1)).toThrow(StaleEpochError);
   });
@@ -508,6 +508,63 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
 
     const after = await rtdb.fetchSnapshot(uid);
     expect(calculateMusteriEmanetToplami(after.emanets, 'c1')['t_22k']).toBe(15);
+  });
+
+  it('keeps post-write audit failures recoverable and never cancels them as unwritten', async () => {
+    class AuditFailTwiceRtdb extends MockRtdbAdapter {
+      public auditFailuresLeft = 2;
+
+      override async writeAuditLog(
+        ...args: Parameters<MockRtdbAdapter['writeAuditLog']>
+      ): Promise<void> {
+        if (this.auditFailuresLeft > 0) {
+          this.auditFailuresLeft -= 1;
+          throw new Error('SIMULATED_AUDIT_FAILURE');
+        }
+        await super.writeAuditLog(...args);
+      }
+    }
+
+    const uid = 'u1';
+    const rtdb = new AuditFailTwiceRtdb();
+    rtdb.seedUser(uid, createSampleSnapshot());
+    const wal = new InMemoryWalStore();
+    const coordinator = new KatipCoordinator({
+      uid,
+      wal,
+      rtdb,
+      getAuthToken: async () => makeServerCoordinatorToken(uid),
+    });
+    const snapshot = await rtdb.fetchSnapshot(uid);
+    const preview = evaluateKatipIntent({
+      intent: {
+        intent: 'mutate_emanet',
+        customerQuery: 'Ahmet',
+        typeQuery: '22 Ayar Altın',
+        emanetIslemTipi: 'emanet-birak',
+        amount: 5,
+      },
+      snapshot,
+      uid,
+      source: 'web',
+      actionId: 'audit_fail_act',
+    });
+    await coordinator.registerPendingAction(preview.pendingAction!);
+
+    const blocked = await coordinator.confirmPendingAction('audit_fail_act');
+    expect(blocked.ok).toBe(false);
+    expect(blocked.status).toBe('barrier_blocked');
+    expect(wal.getWalEntry('audit_fail_act')?.status).toBe('RECORD_WRITTEN');
+    expect(wal.getPendingAction('audit_fail_act')?.status).toBe('processing');
+    expect(rtdb.putCallCount).toBe(1);
+
+    const cancelAfterRecovery = await coordinator.cancelPendingAction('audit_fail_act');
+    expect(cancelAfterRecovery.ok).toBe(false);
+    expect(cancelAfterRecovery.status).toBe('completed');
+    expect(cancelAfterRecovery.message).toContain('iptal edilemez');
+    expect(wal.getWalEntry('audit_fail_act')?.status).toBe('COMPLETED');
+    expect(rtdb.putCallCount).toBe(1);
+    expect(rtdb.getRawUserStore(uid).katipLogs['audit_fail_act']).toBeDefined();
   });
 
   it('handles Telegram updateId 4-state lifecycle: ignores duplicates and recovers crashed update without second financial write', async () => {
@@ -598,6 +655,217 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
     // Balance increased by 3g ONLY ONCE (10 + 3 = 13)
     const after = await rtdb.fetchSnapshot(uid);
     expect(calculateMusteriEmanetToplami(after.emanets, 'c1')['t_22k']).toBe(13);
+  });
+
+  it('never turns an unknown intent into a financial mutation and requires an explicit operation direction', () => {
+    const snapshot = createSampleSnapshot();
+    const base = { snapshot, uid: 'u1', source: 'web' as const, now: new Date('2026-11-27T12:00:00.000Z') };
+
+    const unknown = evaluateKatipIntent({
+      ...base,
+      actionId: 'unknown_1',
+      intent: {
+        intent: 'unsupported_intent' as never,
+        customerQuery: 'Ahmet',
+        typeQuery: '22 Ayar Altın',
+        amount: 5,
+      },
+    });
+    expect(unknown.kind).toBe('clarification_needed');
+    expect(unknown.pendingAction).toBeUndefined();
+
+    const missingDirection = evaluateKatipIntent({
+      ...base,
+      actionId: 'missing_direction',
+      intent: {
+        intent: 'mutate_emanet',
+        customerQuery: 'Ahmet',
+        typeQuery: '22 Ayar Altın',
+        amount: 5,
+      },
+    });
+    expect(missingDirection.kind).toBe('clarification_needed');
+    expect(missingDirection.pendingAction).toBeUndefined();
+  });
+
+  it('applies debt-only balance filtering and evaluates debtor lists from live ledger calculations', () => {
+    const snapshot = createSampleSnapshot();
+    const base = { snapshot, uid: 'u1', source: 'web' as const, now: new Date('2026-11-27T12:00:00.000Z') };
+
+    const debtOnly = evaluateKatipIntent({
+      ...base,
+      actionId: 'debt_only',
+      intent: { intent: 'query_customer_balance', customerQuery: 'Ahmet', categoryFilter: 'borc' },
+    });
+    expect(debtOnly.kind).toBe('query_result');
+    expect(debtOnly.message).toContain('1.500,00 TL');
+    expect(debtOnly.message).not.toContain('10,00 gram');
+
+    const debtors = evaluateKatipIntent({
+      ...base,
+      actionId: 'debtors',
+      intent: { intent: 'query_debtor_list' },
+    });
+    expect(debtors.kind).toBe('query_result');
+    expect(debtors.message).toContain('Ahmet Yılmaz');
+    expect(debtors.message).not.toContain('Mehmet Kaya');
+    expect(debtors.details?.count).toBe(1);
+  });
+
+  it('builds daily totals and latest-emanet results without using conversational memory as financial truth', () => {
+    const snapshot = createSampleSnapshot();
+    snapshot.emanets[1].tarih = '2026-11-27T11:00:00.000Z';
+    const base = { snapshot, uid: 'u1', source: 'web' as const, now: new Date('2026-11-27T12:00:00.000Z') };
+
+    const daily = evaluateKatipIntent({
+      ...base,
+      actionId: 'daily_1',
+      intent: { intent: 'query_daily_summary', dateFilter: { preset: 'today' } },
+    });
+    expect(daily.kind).toBe('query_result');
+    expect(daily.message).toContain('Bugün Özet Raporu');
+    expect(daily.message).toContain('3 işlem');
+    expect(daily.message).toContain('18,00 gram');
+    expect(daily.message).toContain('1.500,00 TL');
+
+    const weekly = evaluateKatipIntent({
+      ...base,
+      actionId: 'weekly_1',
+      intent: { intent: 'query_daily_summary', dateFilter: { preset: 'this_week' } },
+    });
+    expect(weekly.kind).toBe('query_result');
+    expect(weekly.message).toContain('Bu Hafta Özet Raporu');
+    expect(weekly.message).toContain('3 işlem');
+
+    const monthly = evaluateKatipIntent({
+      ...base,
+      actionId: 'monthly_1',
+      intent: { intent: 'query_daily_summary', dateFilter: { preset: 'this_month' } },
+    });
+    expect(monthly.kind).toBe('query_result');
+    expect(monthly.message).toContain('Bu Ay Özet Raporu');
+    expect(monthly.message).toContain('3 işlem');
+
+    const latest = evaluateKatipIntent({
+      ...base,
+      actionId: 'latest_1',
+      intent: { intent: 'query_latest_emanet', limit: 1 },
+    });
+    expect(latest.kind).toBe('query_result');
+    expect(latest.message).toContain('Mehmet Kaya');
+    expect(latest.message).not.toContain('Ahmet Yılmaz');
+  });
+
+  it('uses Europe/Istanbul calendar boundaries even when the Worker runtime is UTC', () => {
+    const bounds = resolveDateBounds(
+      { preset: 'today' },
+      new Date('2026-11-29T22:30:00.000Z'),
+    );
+    expect(new Date(bounds.startMs!).toISOString()).toBe('2026-11-29T21:00:00.000Z');
+    expect(new Date(bounds.endMs!).toISOString()).toBe('2026-11-30T20:59:59.999Z');
+
+    const week = resolveDateBounds(
+      { preset: 'this_week' },
+      new Date('2026-11-29T22:30:00.000Z'),
+    );
+    expect(new Date(week.startMs!).toISOString()).toBe('2026-11-29T21:00:00.000Z');
+    expect(new Date(week.endMs!).toISOString()).toBe('2026-11-30T20:59:59.999Z');
+
+    const month = resolveDateBounds(
+      { preset: 'this_month' },
+      new Date('2026-11-29T22:30:00.000Z'),
+    );
+    expect(new Date(month.startMs!).toISOString()).toBe('2026-10-31T21:00:00.000Z');
+    expect(new Date(month.endMs!).toISOString()).toBe('2026-11-30T20:59:59.999Z');
+
+    const custom = resolveDateBounds(
+      { preset: 'custom', from: '2026-11-27', to: '2026-11-27' },
+      new Date('2026-11-29T22:30:00.000Z'),
+    );
+    expect(new Date(custom.startMs!).toISOString()).toBe('2026-11-26T21:00:00.000Z');
+    expect(new Date(custom.endMs!).toISOString()).toBe('2026-11-27T20:59:59.999Z');
+  });
+
+  it('resolves follow-ups from minimal context while explicit customers override it', () => {
+    const snapshot = createSampleSnapshot();
+    const followUp = applyKatipConversationContext({
+      intent: { intent: 'query_customer_transactions', categoryFilter: 'borc', limit: 1 },
+      snapshot,
+      previousActiveCustomerId: 'c1',
+    });
+    expect(followUp.intent.customerId).toBe('c1');
+    expect(followUp.activeCustomerId).toBe('c1');
+
+    const result = evaluateKatipIntent({
+      intent: followUp.intent,
+      snapshot,
+      uid: 'u1',
+      source: 'web',
+      actionId: 'follow_up',
+      now: new Date('2026-11-27T12:00:00.000Z'),
+    });
+    expect(result.kind).toBe('query_result');
+    expect(result.message).toContain('Ahmet Yılmaz');
+    expect(result.message).toContain('Borç Verme');
+
+    const explicit = applyKatipConversationContext({
+      intent: { intent: 'query_customer_balance', customerQuery: 'Mehmet' },
+      snapshot,
+      previousActiveCustomerId: 'c1',
+    });
+    expect(explicit.intent.customerId).toBe('c2');
+    expect(explicit.activeCustomerId).toBe('c2');
+
+    const invalid = applyKatipConversationContext({
+      intent: { intent: 'query_customer_balance', customerQuery: 'Olmayan Müşteri' },
+      snapshot,
+      previousActiveCustomerId: 'c1',
+    });
+    expect(invalid.intent.customerId).toBeUndefined();
+    expect(invalid.activeCustomerId).toBeUndefined();
+
+    const stale = applyKatipConversationContext({
+      intent: { intent: 'query_customer_balance' },
+      snapshot,
+      previousActiveCustomerId: 'deleted_customer',
+    });
+    expect(stale.intent.customerId).toBeUndefined();
+    expect(stale.activeCustomerId).toBeUndefined();
+  });
+
+  it('stores minimal conversation context with UID, source, and TTL isolation', () => {
+    const backing = new InMemoryWalBacking();
+    const store = new InMemoryWalStore(backing);
+    const now = 1_000_000;
+
+    store.saveConversationContext(
+      'u1',
+      {
+        source: 'web',
+        conversationId: 'default',
+        activeCustomerId: 'c1',
+        lastIntent: 'query_customer_balance',
+      },
+      now,
+    );
+
+    expect(store.getConversationContext('u1', 'web', 'default', now + 1)).toEqual({
+      source: 'web',
+      conversationId: 'default',
+      activeCustomerId: 'c1',
+      lastIntent: 'query_customer_balance',
+      updatedAt: now,
+    });
+    expect(store.getConversationContext('u2', 'web', 'default', now + 1)).toBeNull();
+    expect(store.getConversationContext('u1', 'telegram', 'default', now + 1)).toBeNull();
+    expect(store.getConversationContext('u1', 'web', 'other', now + 1)).toBeNull();
+    expect(
+      store.getConversationContext('u1', 'web', 'default', now + KATIP_CONVERSATION_TTL_MS),
+    ).toBeNull();
+    expect(backing.conversationContexts.size).toBe(0);
+
+    const saved = [...backing.conversationContexts.values()][0];
+    expect(saved).toBeUndefined();
   });
 
   it('rejects unauthorized browser-token writes directly on MockRtdbAdapter and executes SqliteWalStore parameterized SQL', async () => {

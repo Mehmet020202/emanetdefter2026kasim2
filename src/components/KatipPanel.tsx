@@ -16,6 +16,7 @@ import {
   cancelKatipAction,
   confirmKatipAction,
   isWorkerCoordinatorEnabled,
+  resolveKatipCancellationState,
   sendKatipMessage,
   type KatipApiResponse,
   type KatipClientOptions,
@@ -298,18 +299,23 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
     try {
       const res = await cancelKatipAction(entry.actionId, clientOptions);
+      const nextState = resolveKatipCancellationState(res);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === entry.id
             ? {
                 ...m,
-                actionState: 'cancelled',
+                actionState: nextState,
                 actionResultMessage: res.message || 'İşlem iptal edildi.',
               }
             : m,
         ),
       );
-      toast.info('İşlem iptal edildi', res.message || 'Kayıt oluşturulmadı.');
+      if (res.ok) {
+        toast.info('İşlem iptal edildi', res.message || 'Kayıt oluşturulmadı.');
+      } else {
+        toast.warning('İptal uygulanamadı', res.message || 'İşlem iptal edilemedi.');
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'İptal sırasında hata oluştu.';
       setMessages((prev) =>

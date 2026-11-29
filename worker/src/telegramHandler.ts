@@ -4,6 +4,16 @@ import type { CustomerStatementData } from './types';
 
 export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
 
+export class TelegramClientError extends Error {
+  public readonly statusCode: number;
+
+  constructor(message: string, statusCode = 502) {
+    super(message);
+    this.name = 'TelegramClientError';
+    this.statusCode = statusCode;
+  }
+}
+
 export interface TelegramUserLike {
   id: number | string;
   is_bot?: boolean;
@@ -205,8 +215,10 @@ export async function sendTelegramMessage(params: {
   });
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Telegram sendMessage başarısız (${response.status}): ${errText}`);
+    throw new TelegramClientError(
+      `Telegram mesajı gönderilemedi (HTTP ${response.status}). Lütfen daha sonra tekrar deneyin.`,
+      response.status,
+    );
   }
 }
 
@@ -223,7 +235,7 @@ export async function answerTelegramCallbackQuery(params: {
   const baseUrl = (params.baseUrl || DEFAULT_TELEGRAM_API_BASE_URL).trim().replace(/\/+$/g, '');
   const fetchFn = params.fetchFn ?? fetch;
 
-  await fetchFn(`${baseUrl}/bot${token}/answerCallbackQuery`, {
+  const response = await fetchFn(`${baseUrl}/bot${token}/answerCallbackQuery`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -232,6 +244,12 @@ export async function answerTelegramCallbackQuery(params: {
     }),
     signal: params.signal,
   });
+  if (!response.ok) {
+    throw new TelegramClientError(
+      `Telegram işlem yanıtı gönderilemedi (HTTP ${response.status}).`,
+      response.status,
+    );
+  }
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -270,13 +288,23 @@ export async function downloadTelegramFile(params: {
     { method: 'GET', signal: params.signal },
   );
   if (!metaRes.ok) {
-    const errText = await metaRes.text().catch(() => '');
-    throw new Error(`Telegram ses dosyası bilgisi alınamadı (${metaRes.status}): ${errText}`);
+    throw new TelegramClientError(
+      `Telegram ses dosyası bilgisi alınamadı (HTTP ${metaRes.status}).`,
+      metaRes.status,
+    );
   }
-  const metaJson = (await metaRes.json()) as {
+  let metaJson: {
     ok?: boolean;
     result?: { file_path?: string; file_size?: number };
   };
+  try {
+    metaJson = (await metaRes.json()) as {
+      ok?: boolean;
+      result?: { file_path?: string; file_size?: number };
+    };
+  } catch {
+    throw new TelegramClientError('Telegram ses dosyası bilgisi okunamadı.');
+  }
   const filePath = metaJson.result?.file_path;
   if (!metaJson.ok || !filePath) {
     throw new Error('Telegram ses dosyası yolu (file_path) geçersiz.');
@@ -291,8 +319,10 @@ export async function downloadTelegramFile(params: {
     signal: params.signal,
   });
   if (!fileRes.ok) {
-    const errText = await fileRes.text().catch(() => '');
-    throw new Error(`Telegram ses dosyası indirilemedi (${fileRes.status}): ${errText}`);
+    throw new TelegramClientError(
+      `Telegram ses dosyası indirilemedi (HTTP ${fileRes.status}).`,
+      fileRes.status,
+    );
   }
 
   const buffer = await fileRes.arrayBuffer();

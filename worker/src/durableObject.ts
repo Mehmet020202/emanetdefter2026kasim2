@@ -1,7 +1,8 @@
 import { KatipCoordinator } from './coordinator';
+import { getSafeKatipErrorMessage } from './errors';
 import { FirebaseCoordinatorTokenProvider, parseServiceAccountJson } from './firebaseAuth';
 import { parseKatipIntentWithGemini, transcribeKatipAudioWithGemini } from './geminiClient';
-import { evaluateKatipIntent } from './katipCore';
+import { applyKatipConversationContext, evaluateKatipIntent } from './katipCore';
 import type { KatipApiResponse, LedgerCommand, LedgerCommandResult } from './ledgerContract';
 import { FirebaseRtdbRestClient } from './rtdbRestClient';
 import {
@@ -12,7 +13,7 @@ import {
   sendTelegramMessage,
   type TelegramUpdatePayload,
 } from './telegramHandler';
-import type { DurableObjectStateLike } from './types';
+import type { DurableObjectStateLike, KatipPreviewResult, KatipSource } from './types';
 import { SqliteWalStore } from './walStore';
 
 export interface DurableObjectStubLike {
@@ -57,6 +58,51 @@ function generateActionId(prefix: string): string {
       ? crypto.randomUUID().replace(/-/g, '')
       : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   return `${prefix}_${rawUuid.slice(0, 20)}`;
+}
+
+const WEB_CONVERSATION_ID = 'default';
+
+function toKatipApiResponse(preview: KatipPreviewResult): KatipApiResponse {
+  if (preview.kind === 'needs_confirmation' && preview.pendingAction) {
+    return {
+      ok: true,
+      kind: 'needs_confirmation',
+      message: preview.message,
+      actionId: preview.pendingAction.actionId,
+      summary: preview.pendingAction.summary,
+      details: {
+        operationType: preview.pendingAction.operationType,
+        expiresAt: preview.pendingAction.expiresAt,
+      },
+    };
+  }
+
+  if (preview.kind === 'clarification_needed') {
+    return {
+      ok: true,
+      kind: 'clarification_needed',
+      message: preview.message,
+      details: preview.details,
+    };
+  }
+
+  if (preview.kind === 'validation_error') {
+    return {
+      ok: false,
+      kind: 'validation_error',
+      message: preview.message,
+    };
+  }
+
+  return {
+    ok: true,
+    kind: 'query_result',
+    message: preview.message,
+    details: {
+      ...preview.details,
+      statementPayload: preview.statementPayload,
+    },
+  };
 }
 
 /**
@@ -117,6 +163,59 @@ export class KatipCoordinatorDO {
     });
     this.coordinatorCache.set(cleanUid, coordinator);
     return coordinator;
+  }
+
+  private async evaluateKatipMessage(params: {
+    uid: string;
+    message: string;
+    source: KatipSource;
+    conversationId: string;
+    actionId: string;
+  }): Promise<KatipPreviewResult> {
+    const coordinator = this.getCoordinator(params.uid);
+    return coordinator.readWithBarrier(async (snapshot, inLock, signal) => {
+      const previousContext = this.wal.getConversationContext(
+        params.uid,
+        params.source,
+        params.conversationId,
+      );
+      const parsedIntent = await parseKatipIntentWithGemini({
+        apiKey: this.env.GEMINI_API_KEY,
+        model: this.env.GEMINI_MODEL,
+        baseUrl: this.env.GEMINI_API_BASE_URL,
+        userMessage: params.message,
+        activeTypes: snapshot.emanetTypes.map((t) => ({
+          isim: t.isim,
+          takipSekli: t.takipSekli,
+          sembol: t.sembol,
+        })),
+        signal,
+      });
+      const contextual = applyKatipConversationContext({
+        intent: parsedIntent,
+        snapshot,
+        previousActiveCustomerId: previousContext?.activeCustomerId,
+      });
+      const preview = evaluateKatipIntent({
+        intent: contextual.intent,
+        snapshot,
+        uid: params.uid,
+        source: params.source,
+        actionId: params.actionId,
+      });
+
+      this.wal.saveConversationContext(params.uid, {
+        source: params.source,
+        conversationId: params.conversationId,
+        activeCustomerId: contextual.activeCustomerId,
+        lastIntent: parsedIntent.intent,
+      });
+
+      if (preview.kind === 'needs_confirmation' && preview.pendingAction) {
+        inLock.registerPendingAction(preview.pendingAction);
+      }
+      return preview;
+    });
   }
 
   public async fetch(request: Request): Promise<Response> {
@@ -186,13 +285,12 @@ export class KatipCoordinatorDO {
 
       return jsonResponse({ ok: false, message: 'Bilinmeyen DO uç noktası.' }, 404);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'DO işlem hatası.';
-      return jsonResponse({ ok: false, kind: 'error', message: msg }, 500);
+      const message = getSafeKatipErrorMessage(err, 'KÂTİP işlemi şu anda tamamlanamadı. Lütfen tekrar deneyin.');
+      return jsonResponse({ ok: false, kind: 'error', message }, 500);
     }
   }
 
   private async handleWebKatipMessage(uid: string, rawMessage: string): Promise<KatipApiResponse> {
-    const coordinator = this.getCoordinator(uid);
     const message = (rawMessage || '').trim();
     if (!message) {
       return {
@@ -202,70 +300,15 @@ export class KatipCoordinatorDO {
       };
     }
 
-    return coordinator.readWithBarrier(async (snapshot, inLock) => {
-      const parsedIntent = await parseKatipIntentWithGemini({
-        apiKey: this.env.GEMINI_API_KEY,
-        model: this.env.GEMINI_MODEL,
-        baseUrl: this.env.GEMINI_API_BASE_URL,
-        userMessage: message,
-        activeTypes: snapshot.emanetTypes.map((t) => ({
-          isim: t.isim,
-          takipSekli: t.takipSekli,
-          sembol: t.sembol,
-        })),
-      });
-
-      const actionId = generateActionId('web');
-      const preview = evaluateKatipIntent({
-        intent: parsedIntent,
-        snapshot,
-        uid,
-        source: 'web',
-        actionId,
-      });
-
-      if (preview.kind === 'needs_confirmation' && preview.pendingAction) {
-        inLock.registerPendingAction(preview.pendingAction);
-        return {
-          ok: true,
-          kind: 'needs_confirmation',
-          message: preview.message,
-          actionId: preview.pendingAction.actionId,
-          summary: preview.pendingAction.summary,
-          details: {
-            operationType: preview.pendingAction.operationType,
-            expiresAt: preview.pendingAction.expiresAt,
-          },
-        };
-      }
-
-      if (preview.kind === 'clarification_needed') {
-        return {
-          ok: true,
-          kind: 'clarification_needed',
-          message: preview.message,
-          details: preview.details,
-        };
-      }
-
-      if (preview.kind === 'validation_error') {
-        return {
-          ok: false,
-          kind: 'validation_error',
-          message: preview.message,
-        };
-      }
-
-      return {
-        ok: true,
-        kind: 'query_result',
-        message: preview.message,
-        details: {
-          ...preview.details,
-          statementPayload: preview.statementPayload,
-        },
-      };
+    const actionId = generateActionId('web');
+    const preview = await this.evaluateKatipMessage({
+      uid,
+      message,
+      source: 'web',
+      conversationId: WEB_CONVERSATION_ID,
+      actionId,
     });
+    return toKatipApiResponse(preview);
   }
 
   private async handleTelegramUpdate(uid: string, update: TelegramUpdatePayload) {
@@ -374,7 +417,11 @@ export class KatipCoordinatorDO {
             text = transcript.trim();
             fromVoice = true;
           } catch (err) {
-            const failMsg = `⚠️ Sesli mesaj çözümlenemedi: ${err instanceof Error ? err.message : 'Bilinmeyen hata'}. Lütfen tekrar deneyin veya yazılı komut gönderin.`;
+            const detail = getSafeKatipErrorMessage(
+              err,
+              'Sesli mesaj çözümlenemedi. Lütfen tekrar deneyin veya yazılı komut gönderin.',
+            );
+            const failMsg = `⚠️ Sesli mesaj çözümlenemedi: ${detail} Lütfen tekrar deneyin veya yazılı komut gönderin.`;
             if (botToken) {
               await sendTelegramMessage({
                 botToken,
@@ -427,32 +474,12 @@ export class KatipCoordinatorDO {
         }
 
         const actionId = generateActionId(`tg_${actor.updateId}`);
-        const preview = await coordinator.readWithBarrier(async (snapshot, inLock) => {
-          const parsedIntent = await parseKatipIntentWithGemini({
-            apiKey: this.env.GEMINI_API_KEY,
-            model: this.env.GEMINI_MODEL,
-            baseUrl: this.env.GEMINI_API_BASE_URL,
-            userMessage: text,
-            activeTypes: snapshot.emanetTypes.map((t) => ({
-              isim: t.isim,
-              takipSekli: t.takipSekli,
-              sembol: t.sembol,
-            })),
-          });
-
-          const evaluated = evaluateKatipIntent({
-            intent: parsedIntent,
-            snapshot,
-            uid,
-            source: 'telegram',
-            actionId,
-          });
-
-          if (evaluated.kind === 'needs_confirmation' && evaluated.pendingAction) {
-            inLock.registerPendingAction(evaluated.pendingAction);
-          }
-
-          return evaluated;
+        const preview = await this.evaluateKatipMessage({
+          uid,
+          message: text,
+          source: 'telegram',
+          conversationId: actor.chatId,
+          actionId,
         });
 
         const transcriptBanner = fromVoice ? `🎙️ Algılanan komut: "${text}"\n\n` : '';

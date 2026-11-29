@@ -34,6 +34,7 @@ import type {
   ParsedKatipIntent,
   PendingActionInput,
 } from './types';
+import { isKatipIntentType } from './types';
 
 export function foldTurkishForSearch(value: string): string {
   return value
@@ -76,6 +77,55 @@ export function resolveCustomerMatches(customers: Customer[], query: string): Cu
   });
 }
 
+const CUSTOMER_CONTEXT_INTENTS: ReadonlySet<ParsedKatipIntent['intent']> = new Set([
+  'query_customer_balance',
+  'query_customer_details',
+  'query_customer_transactions',
+  'query_customer_report',
+  'statement_request',
+  'mutate_customer_update',
+  'mutate_emanet',
+  'mutate_debt',
+]);
+
+/**
+ * Applies minimal conversational context without treating it as financial data.
+ * An explicitly named customer always takes precedence, including invalid or ambiguous names.
+ */
+export function applyKatipConversationContext(params: {
+  intent: ParsedKatipIntent;
+  snapshot: LedgerSnapshot;
+  previousActiveCustomerId?: string;
+}): { intent: ParsedKatipIntent; activeCustomerId?: string } {
+  const { intent, snapshot } = params;
+  const explicitQuery = (intent.customerQuery || '').trim();
+
+  if (explicitQuery) {
+    const matches = resolveCustomerMatches(snapshot.customers, explicitQuery);
+    const activeCustomerId = matches.length === 1 ? matches[0].id : undefined;
+    return {
+      intent: activeCustomerId ? { ...intent, customerId: activeCustomerId } : intent,
+      activeCustomerId,
+    };
+  }
+
+  const previousCustomer = params.previousActiveCustomerId
+    ? snapshot.customers.find((customer) => customer.id === params.previousActiveCustomerId)
+    : undefined;
+
+  if (
+    CUSTOMER_CONTEXT_INTENTS.has(intent.intent) &&
+    previousCustomer
+  ) {
+    return {
+      intent: { ...intent, customerId: previousCustomer.id },
+      activeCustomerId: previousCustomer.id,
+    };
+  }
+
+  return { intent, activeCustomerId: previousCustomer?.id };
+}
+
 export function resolveTypeMatches(types: EmanetType[], query: string): EmanetType[] {
   const cleanQuery = query.trim();
   if (!cleanQuery) return [];
@@ -91,6 +141,93 @@ export function resolveTypeMatches(types: EmanetType[], query: string): EmanetTy
   return types.filter((t) => foldTurkishForSearch(t.isim).includes(foldedQuery));
 }
 
+const TURKEY_TIME_ZONE = 'Europe/Istanbul';
+
+interface TurkeyDateParts {
+  year: number;
+  month: number;
+  day: number;
+}
+
+interface TurkeyDateTimeParts extends TurkeyDateParts {
+  hour: number;
+  minute: number;
+  second: number;
+  millisecond: number;
+}
+
+function getTurkeyDateTimeParts(date: Date): TurkeyDateTimeParts {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: TURKEY_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = new Map(parts.map((part) => [part.type, part.value]));
+  return {
+    year: Number(values.get('year')),
+    month: Number(values.get('month')),
+    day: Number(values.get('day')),
+    hour: Number(values.get('hour')),
+    minute: Number(values.get('minute')),
+    second: Number(values.get('second')),
+    millisecond: date.getUTCMilliseconds(),
+  };
+}
+
+function getTurkeyDateParts(date: Date): TurkeyDateParts {
+  const { year, month, day } = getTurkeyDateTimeParts(date);
+  return { year, month, day };
+}
+
+function turkeyLocalTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour = 0,
+  minute = 0,
+  second = 0,
+  millisecond = 0,
+): number {
+  const target = Date.UTC(year, month - 1, day, hour, minute, second, millisecond);
+  let guess = target;
+  for (let i = 0; i < 2; i++) {
+    const actual = getTurkeyDateTimeParts(new Date(guess));
+    const actualAsUtc = Date.UTC(
+      actual.year,
+      actual.month - 1,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      actual.second,
+      actual.millisecond,
+    );
+    guess += target - actualAsUtc;
+  }
+  return guess;
+}
+
+function parseCalendarDate(value: string): TurkeyDateParts | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
 export function resolveDateBounds(
   filter?: KatipDateFilter,
   now = new Date(),
@@ -98,46 +235,55 @@ export function resolveDateBounds(
   if (!filter || filter.preset === 'all') {
     return { startMs: null, endMs: null, label: 'Tüm Zamanlar' };
   }
+
+  const today = getTurkeyDateParts(now);
   if (filter.preset === 'today') {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-    return { startMs: start.getTime(), endMs: end.getTime(), label: 'Bugün' };
-  }
-  if (filter.preset === 'this_week') {
-    const day = now.getDay();
-    const diffToMonday = day === 0 ? 6 : day - 1;
-    const start = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() - diffToMonday,
-      0,
-      0,
-      0,
-      0,
-    );
-    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-    return { startMs: start.getTime(), endMs: end.getTime(), label: 'Bu Hafta' };
-  }
-  if (filter.preset === 'this_month') {
-    const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    return { startMs: start.getTime(), endMs: end.getTime(), label: 'Bu Ay' };
+    return {
+      startMs: turkeyLocalTimeToUtc(today.year, today.month, today.day),
+      endMs: turkeyLocalTimeToUtc(today.year, today.month, today.day, 23, 59, 59, 999),
+      label: 'Bugün',
+    };
   }
 
+  if (filter.preset === 'this_week') {
+    const weekday = new Date(Date.UTC(today.year, today.month - 1, today.day)).getUTCDay();
+    const diffToMonday = weekday === 0 ? 6 : weekday - 1;
+    const monday = new Date(Date.UTC(today.year, today.month - 1, today.day - diffToMonday));
+    return {
+      startMs: turkeyLocalTimeToUtc(
+        monday.getUTCFullYear(),
+        monday.getUTCMonth() + 1,
+        monday.getUTCDate(),
+      ),
+      endMs: turkeyLocalTimeToUtc(today.year, today.month, today.day, 23, 59, 59, 999),
+      label: 'Bu Hafta',
+    };
+  }
+
+  if (filter.preset === 'this_month') {
+    const lastDay = new Date(Date.UTC(today.year, today.month, 0)).getUTCDate();
+    return {
+      startMs: turkeyLocalTimeToUtc(today.year, today.month, 1),
+      endMs: turkeyLocalTimeToUtc(today.year, today.month, lastDay, 23, 59, 59, 999),
+      label: 'Bu Ay',
+    };
+  }
+
+  const fromCalendar = filter.from ? parseCalendarDate(filter.from) : null;
+  const toCalendar = filter.to ? parseCalendarDate(filter.to) : null;
   const fromDate = filter.from ? parseSafeDate(filter.from) : null;
   const toDate = filter.to ? parseSafeDate(filter.to) : null;
-  const startMs = fromDate ? fromDate.getTime() : null;
-  const endMs = toDate
-    ? new Date(
-        toDate.getFullYear(),
-        toDate.getMonth(),
-        toDate.getDate(),
-        23,
-        59,
-        59,
-        999,
-      ).getTime()
-    : null;
+  const startMs = fromCalendar
+    ? turkeyLocalTimeToUtc(fromCalendar.year, fromCalendar.month, fromCalendar.day)
+    : fromDate
+      ? fromDate.getTime()
+      : null;
+  const toParts = toDate ? getTurkeyDateParts(toDate) : null;
+  const endMs = toCalendar
+    ? turkeyLocalTimeToUtc(toCalendar.year, toCalendar.month, toCalendar.day, 23, 59, 59, 999)
+    : toParts
+      ? turkeyLocalTimeToUtc(toParts.year, toParts.month, toParts.day, 23, 59, 59, 999)
+      : null;
   const label = `${filter.from ? formatDate(filter.from) : '...'} - ${filter.to ? formatDate(filter.to) : '...'}`;
   return { startMs, endMs, label };
 }
@@ -263,6 +409,20 @@ export function evaluateKatipIntent(params: {
   const { intent, snapshot, uid, source, actionId, now = new Date() } = params;
   const typeMap = new Map(snapshot.emanetTypes.map((t) => [t.id, t]));
   const customerMap = new Map(snapshot.customers.map((c) => [c.id, c]));
+
+  if (!isKatipIntentType(intent.intent) || intent.intent === 'unknown') {
+    return {
+      kind: 'clarification_needed',
+      message:
+        'Bu komutu anlayamadım. Müşteri, işlem ve miktarı belirterek yeniden sorabilir misiniz?',
+    };
+  }
+  if (intent.intent === 'clarification_needed') {
+    return {
+      kind: 'clarification_needed',
+      message: 'Komut biraz belirsiz. Müşteri, işlem türü ve miktarı açıkça belirtir misiniz?',
+    };
+  }
 
   if (intent.intent === 'query_customer_search') {
     const query = (intent.customerQuery || '').trim();
@@ -422,6 +582,96 @@ export function evaluateKatipIntent(params: {
     };
   }
 
+  if (intent.intent === 'query_debtor_list') {
+    let filterTypeIds: Set<string> | null = null;
+    if (intent.typeQuery) {
+      const matched = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matched.length === 0) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.typeQuery}" adlı bir emanet/borç türü bulunamadı.`,
+        };
+      }
+      filterTypeIds = new Set(matched.map((t) => t.id));
+    }
+
+    const debtors: Array<{
+      customer: Customer;
+      debtsByType: Array<{ turId: string; amount: number }>;
+    }> = [];
+    for (const customer of snapshot.customers) {
+      const bakiye = calculateMusteriBakiye(snapshot.emanets, snapshot.debts, customer.id);
+      const debtsByType = Object.entries(bakiye.borc)
+        .filter(([turId, amount]) => amount > 0 && (!filterTypeIds || filterTypeIds.has(turId)))
+        .map(([turId, amount]) => ({ turId, amount }));
+      if (debtsByType.length > 0) debtors.push({ customer, debtsByType });
+    }
+
+    if (debtors.length === 0) {
+      return {
+        kind: 'query_result',
+        message: 'Borç bakiyesi olan müşteri bulunmuyor.',
+        details: { count: 0, debtors: [] },
+      };
+    }
+
+    const slice = debtors.slice(0, intent.limit ?? 25);
+    const lines = slice.map(({ customer, debtsByType }) => {
+      const amounts = debtsByType.map(({ turId, amount }) => {
+        const tur = typeMap.get(turId);
+        return formatMiktarWithBirim(amount, tur?.takipSekli);
+      });
+      return `• ${customer.ad} ${customer.soyad}: ${amounts.join(' | ')}`;
+    });
+    return {
+      kind: 'query_result',
+      message: `Borçlu Müşteriler (${debtors.length} müşteri):\n${lines.join('\n')}`,
+      details: { count: debtors.length, debtors: slice },
+    };
+  }
+
+  if (intent.intent === 'query_latest_emanet') {
+    let filterTypeIds: Set<string> | null = null;
+    if (intent.typeQuery) {
+      const matched = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matched.length === 0) {
+        return {
+          kind: 'clarification_needed',
+          message: `"${intent.typeQuery}" adlı bir emanet/altın türü bulunamadı.`,
+        };
+      }
+      filterTypeIds = new Set(matched.map((t) => t.id));
+    }
+
+    const latest = snapshot.emanets
+      .filter(
+        (e) =>
+          e.islemTipi === 'emanet-birak' && (!filterTypeIds || filterTypeIds.has(e.turId)),
+      )
+      .sort(
+        (a, b) => (parseSafeDate(b.tarih)?.getTime() ?? 0) - (parseSafeDate(a.tarih)?.getTime() ?? 0),
+      );
+    const slice = latest.slice(0, intent.limit ?? 5);
+    if (slice.length === 0) {
+      return {
+        kind: 'query_result',
+        message: 'Henüz alınmış bir emanet kaydı bulunmuyor.',
+        details: { count: 0, items: [] },
+      };
+    }
+
+    const lines = slice.map((e) => {
+      const customer = customerMap.get(e.musteriId);
+      const tur = typeMap.get(e.turId);
+      return `• ${formatDate(e.tarih)} | ${customer ? `${customer.ad} ${customer.soyad}` : 'Bilinmeyen müşteri'} | ${formatMiktarWithBirim(e.miktar, tur?.takipSekli)} ${tur?.isim || 'Bilinmeyen tür'}`;
+    });
+    return {
+      kind: 'query_result',
+      message: `Son Alınan Emanetler (${latest.length} kayıt):\n${lines.join('\n')}`,
+      details: { count: latest.length, items: slice },
+    };
+  }
+
   if (intent.intent === 'query_date_transactions') {
     const bounds = resolveDateBounds(intent.dateFilter ?? { preset: 'today' }, now);
     const categoryFilter = intent.categoryFilter ?? 'all';
@@ -483,6 +733,93 @@ export function evaluateKatipIntent(params: {
       kind: 'query_result',
       message: `${bounds.label} İşlemleri (${combined.length} kayıt):\n${lines.join('\n')}`,
       details: { count: combined.length, items: slice },
+    };
+  }
+
+  if (intent.intent === 'query_daily_summary') {
+    const bounds = resolveDateBounds(intent.dateFilter ?? { preset: 'today' }, now);
+    const categoryFilter = intent.categoryFilter ?? 'all';
+    const inflowByType: Record<string, number> = {};
+    const returnByType: Record<string, number> = {};
+    const debtGivenByType: Record<string, number> = {};
+    const debtPaidByType: Record<string, number> = {};
+    let emanetCount = 0;
+    let debtCount = 0;
+
+    if (categoryFilter === 'all' || categoryFilter === 'emanet') {
+      for (const e of snapshot.emanets) {
+        if (!isWithinDateBounds(e.tarih, bounds)) continue;
+        const amount = toPositiveAmount(e.miktar);
+        if (amount === null) continue;
+        if (e.islemTipi === 'emanet-birak') {
+          inflowByType[e.turId] = roundAmount((inflowByType[e.turId] || 0) + amount);
+        } else {
+          returnByType[e.turId] = roundAmount((returnByType[e.turId] || 0) + amount);
+        }
+        emanetCount++;
+      }
+    }
+
+    if (categoryFilter === 'all' || categoryFilter === 'borc') {
+      for (const d of snapshot.debts) {
+        if (!isWithinDateBounds(d.tarih, bounds)) continue;
+        const amount = toPositiveAmount(d.miktar);
+        if (amount === null) continue;
+        if (d.islemTipi === 'borc-ver') {
+          debtGivenByType[d.turId] = roundAmount((debtGivenByType[d.turId] || 0) + amount);
+        } else {
+          debtPaidByType[d.turId] = roundAmount((debtPaidByType[d.turId] || 0) + amount);
+        }
+        debtCount++;
+      }
+    }
+
+    const count = emanetCount + debtCount;
+    if (count === 0) {
+      return {
+        kind: 'query_result',
+        message: `${bounds.label} için kayıtlı işlem bulunmuyor.`,
+        details: { count: 0, label: bounds.label, emanetCount, debtCount },
+      };
+    }
+
+    const turIds = Array.from(
+      new Set([
+        ...Object.keys(inflowByType),
+        ...Object.keys(returnByType),
+        ...Object.keys(debtGivenByType),
+        ...Object.keys(debtPaidByType),
+      ]),
+    );
+    const lines = turIds.map((turId) => {
+      const tur = typeMap.get(turId);
+      const parts: string[] = [];
+      if (categoryFilter !== 'borc') {
+        parts.push(
+          `Emanet giriş ${formatMiktarWithBirim(inflowByType[turId] || 0, tur?.takipSekli)} | iade ${formatMiktarWithBirim(returnByType[turId] || 0, tur?.takipSekli)}`,
+        );
+      }
+      if (categoryFilter !== 'emanet') {
+        parts.push(
+          `Borç verilen ${formatMiktarWithBirim(debtGivenByType[turId] || 0, tur?.takipSekli)} | ödenen ${formatMiktarWithBirim(debtPaidByType[turId] || 0, tur?.takipSekli)}`,
+        );
+      }
+      return `• ${tur?.isim || 'Tür'}: ${parts.join(' | ')}`;
+    });
+
+    return {
+      kind: 'query_result',
+      message: `${bounds.label} Özet Raporu (${count} işlem):\n${lines.join('\n')}`,
+      details: {
+        count,
+        emanetCount,
+        debtCount,
+        label: bounds.label,
+        inflowByType,
+        returnByType,
+        debtGivenByType,
+        debtPaidByType,
+      },
     };
   }
 
@@ -769,18 +1106,20 @@ export function evaluateKatipIntent(params: {
 
   // Remaining intents require resolving an existing customer
   const customerQuery = (intent.customerQuery || '').trim();
-  if (!customerQuery) {
+  const customerMatches = intent.customerId
+    ? snapshot.customers.filter((c) => c.id === intent.customerId)
+    : resolveCustomerMatches(snapshot.customers, customerQuery);
+  if (!customerQuery && !intent.customerId) {
     return {
       kind: 'clarification_needed',
       message: 'Lütfen işlem veya sorgu yapmak istediğiniz müşterinin adını belirtin.',
     };
   }
 
-  const customerMatches = resolveCustomerMatches(snapshot.customers, customerQuery);
   if (customerMatches.length === 0) {
     return {
       kind: 'clarification_needed',
-      message: `"${customerQuery}" ile eşleşen bir müşteri bulunamadı.`,
+      message: `"${customerQuery || 'Belirtilen müşteri'}" ile eşleşen bir müşteri bulunamadı.`,
     };
   }
   if (customerMatches.length > 1) {
@@ -898,25 +1237,41 @@ export function evaluateKatipIntent(params: {
       new Set([...Object.keys(bakiye.emanet), ...Object.keys(bakiye.borc), ...Object.keys(bakiye.net)]),
     ).filter((id) => !filterTypeIds || filterTypeIds.has(id));
 
+    const categoryFilter = intent.categoryFilter ?? 'all';
     const lines: string[] = [];
     for (const turId of turIds) {
       const tur = typeMap.get(turId);
       const e = bakiye.emanet[turId] ?? 0;
       const b = bakiye.borc[turId] ?? 0;
       const n = bakiye.net[turId] ?? 0;
-      if (e === 0 && b === 0 && n === 0) continue;
-      lines.push(
-        `• ${tur?.isim || 'Tür'}: Emanet ${formatMiktarWithBirim(e, tur?.takipSekli)}, Borç ${formatMiktarWithBirim(b, tur?.takipSekli)}, Net ${formatNetBakiye(n, tur)}`,
-      );
+      if (categoryFilter === 'emanet') {
+        if (e === 0) continue;
+        lines.push(`• ${tur?.isim || 'Tür'}: Emanet ${formatMiktarWithBirim(e, tur?.takipSekli)}`);
+      } else if (categoryFilter === 'borc') {
+        if (b === 0) continue;
+        lines.push(`• ${tur?.isim || 'Tür'}: Borç ${formatMiktarWithBirim(b, tur?.takipSekli)}`);
+      } else {
+        if (e === 0 && b === 0 && n === 0) continue;
+        lines.push(
+          `• ${tur?.isim || 'Tür'}: Emanet ${formatMiktarWithBirim(e, tur?.takipSekli)}, Borç ${formatMiktarWithBirim(b, tur?.takipSekli)}, Net ${formatNetBakiye(n, tur)}`,
+        );
+      }
     }
 
+    const emptyMessage =
+      categoryFilter === 'emanet'
+        ? `${fullName} için aktif emanet bakiyesi bulunmuyor.`
+        : categoryFilter === 'borc'
+          ? `${fullName} için aktif borç bakiyesi bulunmuyor.`
+          : `${fullName} için aktif emanet veya borç bakiyesi bulunmuyor (Dengede).`;
+    const statusPart = categoryFilter === 'all' ? ` (${bakiye.durum.genelDurum})` : '';
     return {
       kind: 'query_result',
       message:
         lines.length === 0
-          ? `${fullName} için aktif emanet veya borç bakiyesi bulunmuyor (Dengede).`
-          : `${fullName} Bakiye Özeti (${bakiye.durum.genelDurum}):\n${lines.join('\n')}`,
-      details: { customerId: customer.id, bakiye },
+          ? emptyMessage
+          : `${fullName} Bakiye Özeti${statusPart}:\n${lines.join('\n')}`,
+      details: { customerId: customer.id, categoryFilter, bakiye },
     };
   }
 
@@ -983,6 +1338,25 @@ export function evaluateKatipIntent(params: {
       kind: 'query_result',
       message: `${fullName} için hesap ekstresi hazırlandı (${stmt.rows.length} işlem).`,
       statementPayload: stmt,
+    };
+  }
+
+  if (intent.intent !== 'mutate_emanet' && intent.intent !== 'mutate_debt') {
+    return {
+      kind: 'clarification_needed',
+      message: 'Bu komut için geçerli bir finansal işlem belirlenemedi.',
+    };
+  }
+  if (intent.intent === 'mutate_emanet' && !intent.emanetIslemTipi) {
+    return {
+      kind: 'clarification_needed',
+      message: 'Emanet işleminin emanet bırakma mı, emanet iade mi olduğunu belirtin.',
+    };
+  }
+  if (intent.intent === 'mutate_debt' && !intent.borcIslemTipi) {
+    return {
+      kind: 'clarification_needed',
+      message: 'Borç işleminin borç verme mi, borç ödeme mi olduğunu belirtin.',
     };
   }
 
@@ -1078,6 +1452,13 @@ export function evaluateKatipIntent(params: {
       kind: 'needs_confirmation',
       message: `${summary}\n\nBu işlemi kaydetmemi onaylıyor musunuz?`,
       pendingAction: pending,
+    };
+  }
+
+  if (intent.intent !== 'mutate_debt') {
+    return {
+      kind: 'clarification_needed',
+      message: 'Bu komut için geçerli bir borç işlemi belirlenemedi.',
     };
   }
 

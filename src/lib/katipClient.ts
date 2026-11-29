@@ -206,6 +206,52 @@ export class KatipClientError extends Error {
   }
 }
 
+const KATIP_API_KINDS: ReadonlySet<string> = new Set([
+  'query_result',
+  'needs_confirmation',
+  'clarification_needed',
+  'validation_error',
+  'completed',
+  'cancelled',
+  'error',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function assertKatipApiResponse(value: unknown): asserts value is KatipApiResponse {
+  if (
+    !isRecord(value) ||
+    typeof value.ok !== 'boolean' ||
+    typeof value.kind !== 'string' ||
+    !KATIP_API_KINDS.has(value.kind as KatipApiResponse['kind']) ||
+    typeof value.message !== 'string'
+  ) {
+    throw new KatipClientError('KÂTİP sunucusu geçerli bir yanıt döndürmedi.', 502);
+  }
+}
+
+export function resolveKatipCancellationState(
+  response: KatipApiResponse,
+): 'cancelled' | 'completed' | 'failed' {
+  if (response.ok) return 'cancelled';
+  return response.details?.status === 'completed' ? 'completed' : 'failed';
+}
+
+function workerUnavailableMessage(path: string): string {
+  if (path.includes('/api/katip/confirm')) {
+    return 'Onay işlemi şu anda tamamlanamadı. Lütfen tekrar deneyin.';
+  }
+  if (path.includes('/api/katip/cancel')) {
+    return 'İptal işlemi şu anda tamamlanamadı. Lütfen tekrar deneyin.';
+  }
+  if (path.includes('/api/katip/message')) {
+    return 'KÂTİP yanıt verirken bir sunucu hatası oluştu. Lütfen tekrar deneyin.';
+  }
+  return 'Defter işlemi şu anda tamamlanamadı. Lütfen tekrar deneyin.';
+}
+
 export function getWorkerBaseUrl(explicitBaseUrl?: string): string {
   const fromArg = typeof explicitBaseUrl === 'string' ? explicitBaseUrl : undefined;
   const fromEnv =
@@ -259,23 +305,31 @@ export function getLedgerEndpointForCommand(kind: LedgerCommand['kind']): string
 }
 
 async function resolveBearerToken(options?: KatipClientOptions): Promise<string> {
-  if (options?.getIdToken) {
-    const token = (await options.getIdToken()).trim();
+  try {
+    if (options?.getIdToken) {
+      const token = (await options.getIdToken()).trim();
+      if (!token) {
+        throw new KatipClientError('Oturum doğrulama jetonu alınamadı.', 401);
+      }
+      return token;
+    }
+
+    const currentUser = auth?.currentUser;
+    if (!currentUser) {
+      throw new KatipClientError('Oturum açık değil. Lütfen tekrar giriş yapın.', 401);
+    }
+    const token = (await currentUser.getIdToken()).trim();
     if (!token) {
-      throw new KatipClientError('Oturum doğrulama jetonu alınamadı.', 401);
+      throw new KatipClientError('Firebase kimlik doğrulama jetonu alınamadı.', 401);
     }
     return token;
+  } catch (err) {
+    if (err instanceof KatipClientError) throw err;
+    throw new KatipClientError(
+      'Firebase kimlik doğrulama jetonu alınamadı. Lütfen tekrar giriş yapın.',
+      401,
+    );
   }
-
-  const currentUser = auth?.currentUser;
-  if (!currentUser) {
-    throw new KatipClientError('Oturum açık değil. Lütfen tekrar giriş yapın.', 401);
-  }
-  const token = (await currentUser.getIdToken()).trim();
-  if (!token) {
-    throw new KatipClientError('Firebase kimlik doğrulama jetonu alınamadı.', 401);
-  }
-  return token;
 }
 
 async function postWorkerJson<T>(
@@ -304,10 +358,23 @@ async function postWorkerJson<T>(
       },
       body: JSON.stringify(body),
     });
-  } catch (err) {
+  } catch {
     throw new KatipClientError(
-      `KÂTİP Worker sunucusuna bağlanılamadı: ${err instanceof Error ? err.message : 'Ağ hatası'}`,
+      'KÂTİP Worker sunucusuna bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.',
       503,
+    );
+  }
+
+  if (response.status >= 500) {
+    throw new KatipClientError(workerUnavailableMessage(path), response.status);
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    throw new KatipClientError(
+      response.status === 401
+        ? 'Oturum doğrulaması başarısız. Lütfen tekrar giriş yapın.'
+        : 'Bu işlem için yetkiniz bulunmuyor.',
+      response.status,
     );
   }
 
@@ -321,12 +388,8 @@ async function postWorkerJson<T>(
     );
   }
 
-  if (response.status === 401 || response.status === 403) {
-    const msg =
-      (parsed as { message?: string; error?: string } | null)?.message ||
-      (parsed as { error?: string } | null)?.error ||
-      'Oturum doğrulaması başarısız. Lütfen tekrar giriş yapın.';
-    throw new KatipClientError(msg, response.status);
+  if (!isRecord(parsed)) {
+    throw new KatipClientError('KÂTİP sunucusu geçerli bir yanıt döndürmedi.', 502);
   }
 
   return { status: response.status, data: parsed as T };
@@ -444,14 +507,12 @@ export async function sendKatipMessage(
   message: string,
   options?: KatipClientOptions,
 ): Promise<KatipApiResponse> {
-  const { status, data } = await postWorkerJson<KatipApiResponse>(
+  const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/message',
     { message, source: 'web' },
     options,
   );
-  if (status >= 500 && !data.ok) {
-    throw new KatipClientError(data.message || 'KÂTİP yanıt verirken bir hata oluştu.', status);
-  }
+  assertKatipApiResponse(data);
   return data;
 }
 
@@ -459,14 +520,12 @@ export async function confirmKatipAction(
   actionId: string,
   options?: KatipClientOptions,
 ): Promise<KatipApiResponse> {
-  const { status, data } = await postWorkerJson<KatipApiResponse>(
+  const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/confirm',
     { actionId },
     options,
   );
-  if (status >= 500 && !data.ok) {
-    throw new KatipClientError(data.message || 'Onay işlemi sırasında sunucu hatası oluştu.', status);
-  }
+  assertKatipApiResponse(data);
   return data;
 }
 
@@ -474,13 +533,11 @@ export async function cancelKatipAction(
   actionId: string,
   options?: KatipClientOptions,
 ): Promise<KatipApiResponse> {
-  const { status, data } = await postWorkerJson<KatipApiResponse>(
+  const { data } = await postWorkerJson<KatipApiResponse>(
     '/api/katip/cancel',
     { actionId },
     options,
   );
-  if (status >= 500 && !data.ok) {
-    throw new KatipClientError(data.message || 'İptal işlemi sırasında sunucu hatası oluştu.', status);
-  }
+  assertKatipApiResponse(data);
   return data;
 }

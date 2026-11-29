@@ -462,13 +462,19 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
                     intent: 'query_customer_balance',
                     customerQuery: 'Ahmet Yılmaz',
                   }
-                : {
-                    intent: 'mutate_emanet',
-                    customerQuery: 'Ahmet Yılmaz',
-                    typeQuery: 'Has Altın',
-                    emanetIslemTipi: 'emanet-birak',
-                    amount: parsedNum,
-                  };
+                : lowerPrompt.includes('son ödeme') || lowerPrompt.includes('son işlem')
+                  ? {
+                      intent: 'query_customer_transactions',
+                      categoryFilter: 'borc',
+                      limit: 5,
+                    }
+                  : {
+                      intent: 'mutate_emanet',
+                      customerQuery: 'Ahmet Yılmaz',
+                      typeQuery: 'Has Altın',
+                      emanetIslemTipi: 'emanet-birak',
+                      amount: parsedNum,
+                    };
 
             return sendJson(200, {
               candidates: [{ content: { parts: [{ text: JSON.stringify(intentObj) }] } }],
@@ -1080,7 +1086,98 @@ describe('AŞAMA 2 — Gerçek SQLite WAL, Wrangler DO (workerd), Token/JWKS, Ge
       });
       expect(emptyVoiceRes.status).toBe(200);
       const emptyReply = sentTelegramMessages[sentTelegramMessages.length - 1];
-      expect(String(emptyReply.payload.text)).toMatch(/komut algılanamadı/i);
+      expect(String(emptyReply.payload.text)).toMatch(/anlaşılır bir Türkçe komut bulunamadı/i);
+    });
+    it('Web ve Telegram takip soruları müşteri bağlamını izole eder ve güncel Firebase verisini okur', async () => {
+      const idToken = mintWebIdToken(uid);
+      rtdbState.debts = {
+        d_debt: {
+          id: 'd_debt',
+          musteriId: 'c1',
+          turId: 't1',
+          islemTipi: 'borc-ver',
+          miktar: 10,
+          aciklama: 'Test borç',
+          tarih: '2026-01-03T10:00:00.000Z',
+          createdAt: '2026-01-03T10:00:00.000Z',
+          updatedAt: '2026-01-03T10:00:00.000Z',
+        },
+        d_payment: {
+          id: 'd_payment',
+          musteriId: 'c1',
+          turId: 't1',
+          islemTipi: 'borc-ode',
+          miktar: 2,
+          aciklama: 'Test ödeme',
+          tarih: '2026-01-04T10:00:00.000Z',
+          createdAt: '2026-01-04T10:00:00.000Z',
+          updatedAt: '2026-01-04T10:00:00.000Z',
+        },
+      };
+
+      const webBalanceRes = await worker.fetch('http://localhost/api/katip/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({ message: 'Ahmet Yılmaz bakiye' }),
+      });
+      expect(webBalanceRes.status).toBe(200);
+      const webBalance = (await webBalanceRes.json()) as { message: string };
+      expect(webBalance.message).toContain('Ahmet Yılmaz');
+      expect(webBalance.message).toContain('8,00 gram');
+
+      // Change the live mock RTDB after context was saved. The follow-up must not use cached financial data.
+      (rtdbState.debts.d_payment as Record<string, unknown>).miktar = 3;
+      const webFollowUpRes = await worker.fetch('http://localhost/api/katip/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+        body: JSON.stringify({ message: 'Peki son ödemesi ne zaman?' }),
+      });
+      expect(webFollowUpRes.status).toBe(200);
+      const webFollowUp = (await webFollowUpRes.json()) as { message: string };
+      expect(webFollowUp.message).toContain('Ahmet Yılmaz');
+      expect(webFollowUp.message).toContain('Borç Ödeme');
+      expect(webFollowUp.message).toContain('3,00 gram');
+
+      const followUpGeminiRequest = geminiRequests[geminiRequests.length - 1];
+      const followUpPrompt = JSON.stringify(followUpGeminiRequest.contents);
+      expect(followUpPrompt).toContain('Peki son ödemesi ne zaman?');
+      expect(followUpPrompt).not.toContain('Ahmet Yılmaz');
+
+      const telegramChatId = 777889;
+      const sendTelegramText = async (updateId: number, text: string) => {
+        const response = await worker.fetch('http://localhost/telegram/webhook', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Telegram-Bot-Api-Secret-Token': 'tg_super_secret_42',
+          },
+          body: JSON.stringify({
+            update_id: updateId,
+            message: {
+              message_id: updateId,
+              from: { id: 777888 },
+              chat: { id: telegramChatId },
+              text,
+            },
+          }),
+        });
+        expect(response.status).toBe(200);
+      };
+
+      // A new Telegram chat must not inherit the Web conversation's active customer.
+      const beforeIsolatedFollowUp = sentTelegramMessages.length;
+      await sendTelegramText(6001, 'Peki son ödemesi ne zaman?');
+      const isolatedReply = sentTelegramMessages[sentTelegramMessages.length - 1];
+      expect(sentTelegramMessages.length).toBe(beforeIsolatedFollowUp + 1);
+      expect(String(isolatedReply.payload.text)).toContain('müşterinin adını');
+      expect(String(isolatedReply.payload.text)).not.toContain('Ahmet Yılmaz');
+
+      await sendTelegramText(6002, 'Ahmet Yılmaz bakiye');
+      await sendTelegramText(6003, 'Peki son ödemesi ne zaman?');
+      const telegramFollowUp = sentTelegramMessages[sentTelegramMessages.length - 1];
+      expect(String(telegramFollowUp.payload.text)).toContain('Ahmet Yılmaz');
+      expect(String(telegramFollowUp.payload.text)).toContain('Borç Ödeme');
+      expect(String(telegramFollowUp.payload.text)).toContain('3,00 gram');
     });
   });
 
