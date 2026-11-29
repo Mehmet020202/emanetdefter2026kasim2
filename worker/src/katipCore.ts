@@ -414,13 +414,14 @@ export function evaluateKatipIntent(params: {
     return {
       kind: 'clarification_needed',
       message:
-        'Bu komutu anlayamadım. Müşteri, işlem ve miktarı belirterek yeniden sorabilir misiniz?',
+        'Bu komutu anlayamadım. Müşteri, bakiye, emanet/borç, tür, rapor veya çöp kutusu işlemlerinden birini belirterek tekrar deneyebilir misiniz?',
     };
   }
   if (intent.intent === 'clarification_needed') {
     return {
       kind: 'clarification_needed',
-      message: 'Komut biraz belirsiz. Müşteri, işlem türü ve miktarı açıkça belirtir misiniz?',
+      message:
+        'Komut biraz belirsiz. Hangi işlemi (ör. yeni müşteri, bakiye sorgu, emanet/borç ekleme veya silme) ve ilgili bilgileri yapmak istediğinizi biraz daha açık belirtir misiniz?',
     };
   }
 
@@ -891,6 +892,355 @@ export function evaluateKatipIntent(params: {
           ? `${bounds.label} döneminde borç kaydı bulunmuyor.`
           : `${bounds.label} Borç Raporu (${count} işlem):\n${lines.join('\n')}`,
       details: { count, periodTotalsByType, paidByType },
+    };
+  }
+
+  if (intent.intent === 'mutate_customer_delete') {
+    const query = (intent.customerQuery || '').trim();
+    if (!query) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Hangi müşteriyi silmek istiyorsunuz? Müşteri adını belirtin.',
+      };
+    }
+    const matches = resolveCustomerMatches(snapshot.customers, query);
+    if (matches.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `"${query}" adına uyan kayıtlı müşteri bulunamadı.`,
+      };
+    }
+    if (matches.length > 1) {
+      const names = matches
+        .slice(0, 5)
+        .map((c) => `#${c.sira} ${c.ad} ${c.soyad}`)
+        .join(', ');
+      return {
+        kind: 'clarification_needed',
+        message: `"${query}" için birden fazla müşteri bulundu (${names}). Hangisini silmek istediğinizi tam adıyla belirtin.`,
+      };
+    }
+    const target = matches[0];
+    const emanetCount = snapshot.emanets.filter((e) => e.musteriId === target.id).length;
+    const debtCount = snapshot.debts.filter((d) => d.musteriId === target.id).length;
+    const summary = `Müşteri silme (çöp kutusuna taşıma): #${target.sira} ${target.ad} ${target.soyad} (${emanetCount} emanet, ${debtCount} borç kaydıyla birlikte)`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: target.id,
+        targetCollection: 'customers',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'customer_delete',
+            clientMutationId: actionId,
+            customerId: target.id,
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'mutate_type_delete') {
+    const typeQuery = (intent.typeQuery || '').trim();
+    if (!typeQuery) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Hangi emanet/altın türünü silmek istiyorsunuz? Tür adını belirtin.',
+      };
+    }
+    const matched = resolveTypeMatches(snapshot.emanetTypes, typeQuery);
+    if (matched.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `"${typeQuery}" adına uyan bir emanet/altın türü bulunamadı.`,
+      };
+    }
+    if (matched.length > 1) {
+      return {
+        kind: 'clarification_needed',
+        message: `"${typeQuery}" için birden fazla tür eşleşti (${matched.map((t) => t.isim).join(', ')}). Tam tür adını belirtin.`,
+      };
+    }
+    const target = matched[0];
+    const usedCount =
+      snapshot.emanets.filter((e) => e.turId === target.id).length +
+      snapshot.debts.filter((d) => d.turId === target.id).length;
+    if (usedCount > 0) {
+      return {
+        kind: 'validation_error',
+        message: `"${target.isim}" türü ${usedCount} adet aktif emanet/borç kaydında kullanıldığı için silinemez.`,
+      };
+    }
+    const summary = `Tür silme (çöp kutusuna taşıma): ${target.isim} (${target.takipSekli})`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: '__system__',
+        targetCollection: 'emanetTypes',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'type_delete',
+            clientMutationId: actionId,
+            typeId: target.id,
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'mutate_transaction_delete') {
+    const custQuery = (intent.customerQuery || '').trim();
+    if (!custQuery) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Hangi müşterinin emanet veya borç kaydını silmek istiyorsunuz? Müşteri adını belirtin.',
+      };
+    }
+    const matches = resolveCustomerMatches(snapshot.customers, custQuery);
+    if (matches.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `"${custQuery}" adına uyan kayıtlı müşteri bulunamadı.`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        kind: 'clarification_needed',
+        message: `"${custQuery}" için birden fazla müşteri bulundu (${matches.slice(0, 5).map((c) => `${c.ad} ${c.soyad}`).join(', ')}). Tam adıyla belirtin.`,
+      };
+    }
+    const customer = matches[0];
+    let targetTypeId: string | undefined;
+    if (intent.typeQuery) {
+      const matchedTypes = resolveTypeMatches(snapshot.emanetTypes, intent.typeQuery);
+      if (matchedTypes.length === 1) {
+        targetTypeId = matchedTypes[0].id;
+      }
+    }
+
+    const cat = intent.categoryFilter ?? 'all';
+    const candidateEmanets =
+      cat === 'borc'
+        ? []
+        : snapshot.emanets
+            .filter((e) => e.musteriId === customer.id)
+            .filter((e) => (!targetTypeId ? true : e.turId === targetTypeId))
+            .filter((e) => (intent.amount ? Math.abs(e.miktar - intent.amount) < 0.0001 : true))
+            .map((e) => ({ kind: 'emanet' as const, record: e, ts: parseSafeDate(e.tarih || e.createdAt).getTime() }));
+    const candidateDebts =
+      cat === 'emanet'
+        ? []
+        : snapshot.debts
+            .filter((d) => d.musteriId === customer.id)
+            .filter((d) => (!targetTypeId ? true : d.turId === targetTypeId))
+            .filter((d) => (intent.amount ? Math.abs(d.miktar - intent.amount) < 0.0001 : true))
+            .map((d) => ({ kind: 'borc' as const, record: d, ts: parseSafeDate(d.tarih || d.createdAt).getTime() }));
+
+    const allCandidates = [...candidateEmanets, ...candidateDebts].sort((a, b) => b.ts - a.ts);
+    if (allCandidates.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: `${customer.ad} ${customer.soyad} için belirtilen kriterlere uyan emanet/borç kaydı bulunamadı.`,
+      };
+    }
+    const chosen = allCandidates[0];
+    const t = typeMap.get(chosen.record.turId);
+    const label = t ? `${t.isim}` : chosen.record.turId;
+    const unitText = formatMiktarWithBirim(chosen.record.miktar, t?.takipSekli ?? 'gram');
+    const dateText = formatDate(chosen.record.tarih || chosen.record.createdAt);
+    const opLabel = chosen.kind === 'emanet' ? 'Emanet kaydı' : 'Borç kaydı';
+    const summary = `${opLabel} silme (çöp kutusuna taşıma): ${customer.ad} ${customer.soyad} · ${dateText} · ${unitText} ${label}`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: customer.id,
+        targetCollection: chosen.kind === 'emanet' ? 'emanets' : 'debts',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command:
+            chosen.kind === 'emanet'
+              ? { kind: 'emanet_delete', clientMutationId: actionId, recordId: chosen.record.id }
+              : { kind: 'debt_delete', clientMutationId: actionId, recordId: chosen.record.id },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'query_trash') {
+    const trashList = [...(snapshot.trash || [])].sort(
+      (a, b) => parseSafeDate(b.deletedAt).getTime() - parseSafeDate(a.deletedAt).getTime(),
+    );
+    if (trashList.length === 0) {
+      return {
+        kind: 'query_result',
+        message: 'Çöp kutusu şu anda boş.',
+        details: { count: 0, items: [] },
+      };
+    }
+    const slice = trashList.slice(0, intent.limit ?? 20);
+    const lines = slice.map((item, idx) => {
+      const dataObj = (item.data || {}) as Record<string, unknown>;
+      const desc =
+        item.type === 'customer'
+          ? `Müşteri: ${dataObj.ad || ''} ${dataObj.soyad || ''}`.trim()
+          : item.type === 'emanetType'
+            ? `Tür: ${dataObj.isim || ''}`.trim()
+            : item.type === 'emanet'
+              ? `Emanet: ${dataObj.miktar || ''} (${dataObj.islemTipi || ''})`
+              : `Borç: ${dataObj.miktar || ''} (${dataObj.islemTipi || ''})`;
+      return `${idx + 1}. [${item.id}] ${desc} · Silinme: ${formatDate(item.deletedAt)}`;
+    });
+    return {
+      kind: 'query_result',
+      message: `Çöp Kutusu (${trashList.length} kayıt):\n${lines.join('\n')}`,
+      details: { count: trashList.length, items: slice },
+    };
+  }
+
+  if (intent.intent === 'mutate_trash_restore') {
+    const trashList = [...(snapshot.trash || [])].sort(
+      (a, b) => parseSafeDate(b.deletedAt).getTime() - parseSafeDate(a.deletedAt).getTime(),
+    );
+    if (trashList.length === 0) {
+      return {
+        kind: 'validation_error',
+        message: 'Çöp kutusu boş olduğu için geri yüklenecek kayıt yok.',
+      };
+    }
+    const q = (intent.trashQuery || intent.customerQuery || intent.typeQuery || '').trim();
+    let target = trashList[0];
+    if (q) {
+      const foldedQ = foldTurkishForSearch(q);
+      const matched = trashList.filter((item) => {
+        if (foldTurkishForSearch(item.id).includes(foldedQ)) return true;
+        const dataStr = foldTurkishForSearch(JSON.stringify(item.data || {}));
+        return dataStr.includes(foldedQ);
+      });
+      if (matched.length === 0) {
+        return {
+          kind: 'validation_error',
+          message: `Çöp kutusunda "${q}" ile eşleşen bir kayıt bulunamadı.`,
+        };
+      }
+      target = matched[0];
+    }
+    const summary = `Çöp kutusundan geri yükleme: ${target.type} (${target.id})`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: '__system__',
+        targetCollection: 'trash',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'trash_restore',
+            clientMutationId: actionId,
+            trashId: target.id,
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'mutate_trash_empty') {
+    const trashCount = (snapshot.trash || []).length;
+    if (trashCount === 0) {
+      return {
+        kind: 'query_result',
+        message: 'Çöp kutusu zaten boş.',
+      };
+    }
+    const summary = `Çöp kutusunu kalıcı olarak boşalt (${trashCount} kayıt kalıcı silinecek)`;
+    return {
+      kind: 'needs_confirmation',
+      message: `⚠️ ${summary}\nBu işlem geri alınamaz. Onaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: '__system__',
+        targetCollection: 'trash',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'trash_empty',
+            clientMutationId: actionId,
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
+    };
+  }
+
+  if (intent.intent === 'mutate_settings_update') {
+    const s = intent.settingsUpdate;
+    const settingsPayload: Record<string, string> = {};
+    if (s?.firmaAdi) settingsPayload.firmaAdi = s.firmaAdi;
+    if (s?.yetkili) settingsPayload.yetkili = s.yetkili;
+    if (s?.telefon) settingsPayload.telefon = s.telefon;
+    if (s?.adres) settingsPayload.adres = s.adres;
+    if (Object.keys(settingsPayload).length === 0) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Hangi ayarı güncellemek istiyorsunuz? (Örn. firma adı, yetkili adı, telefon veya adres belirtin.)',
+      };
+    }
+    const summary = `İşletme ayarlarını güncelle: ${Object.entries(settingsPayload)
+      .map(([k, v]) => `${k}="${v}"`)
+      .join(', ')}`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\nOnaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: '__system__',
+        targetCollection: 'customers',
+        deterministicRecordId: actionId,
+        operationType: 'ledger-command',
+        payload: {
+          command: {
+            kind: 'settings_save',
+            clientMutationId: actionId,
+            settings: settingsPayload,
+          },
+        },
+        expiresAt: nowMs + 10 * 60 * 1000,
+      },
     };
   }
 
@@ -1520,6 +1870,10 @@ export function validateActionAgainstLiveSnapshot(params: {
   snapshot: LedgerSnapshot;
 }): { valid: boolean; reason?: string } {
   const { operationType, musteriId, payload, snapshot } = params;
+
+  if (operationType === 'ledger-command') {
+    return { valid: true };
+  }
 
   if (operationType === 'customer-add') {
     const ad = String(payload.ad || '').trim();

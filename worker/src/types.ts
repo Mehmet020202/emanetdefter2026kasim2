@@ -52,8 +52,15 @@ export const KATIP_INTENT_VALUES = [
   'mutate_debt',
   'mutate_customer_add',
   'mutate_customer_update',
+  'mutate_customer_delete',
   'mutate_type_add',
   'mutate_type_update',
+  'mutate_type_delete',
+  'mutate_transaction_delete',
+  'query_trash',
+  'mutate_trash_restore',
+  'mutate_trash_empty',
+  'mutate_settings_update',
 ] as const;
 
 export type KatipIntentType = (typeof KATIP_INTENT_VALUES)[number];
@@ -114,6 +121,13 @@ export interface ParsedKatipIntent {
     sembol?: string;
     renk?: string;
     aciklama?: string;
+  };
+  trashQuery?: string;
+  settingsUpdate?: {
+    firmaAdi?: string;
+    yetkili?: string;
+    telefon?: string;
+    adres?: string;
   };
 }
 
@@ -180,7 +194,8 @@ export interface PendingActionInput {
     | 'customer-add'
     | 'customer-update'
     | 'type-add'
-    | 'type-update';
+    | 'type-update'
+    | 'ledger-command';
   payload: Record<string, unknown>;
   expiresAt: number;
 }
