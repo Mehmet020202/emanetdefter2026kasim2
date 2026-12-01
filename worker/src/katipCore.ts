@@ -162,7 +162,18 @@ export function resolveTypeMatches(types: EmanetType[], query: string): EmanetTy
     );
     if (exact.length > 0) return exact;
 
-    return types.filter((t) => foldTurkishForSearch(t.isim).includes(foldedQuery));
+    const substringMatches = types.filter((t) => foldTurkishForSearch(t.isim).includes(foldedQuery));
+    if (substringMatches.length > 0) return substringMatches;
+
+    // Natural speech often reverses catalog word order ("eski tam" vs
+    // "tam altın eski") or omits the word "altın" ("çeyrek"). Only match
+    // when every meaningful query token is present in the same catalog name.
+    const tokens = foldedQuery.split(/\s+/).filter((token) => token.length > 1 && token !== 'altin');
+    if (!tokens.length) return [];
+    return types.filter((t) => {
+      const foldedName = foldTurkishForSearch(t.isim);
+      return tokens.every((token) => foldedName.includes(token));
+    });
   };
 
   const direct = matchByString(cleanQuery);
@@ -341,9 +352,9 @@ export function enrichIntentFromUserMessage(
   }
 
   if (next.intent === 'mutate_emanet' && !next.emanetIslemTipi) {
-    if (/\b(iade|geri al|geri ver(?:dim|di)?|teslim et(?:tim|ti)?|cikis|boz)\b/.test(folded)) {
+    if (/\b(iade(?:\w*)?|iade et(?:ti|tim|tin|tik|tiler)?|geri al(?:di|dim|din|dik|dilar)?|geri ver(?:di|dim|din|dik|diler)?|teslim al(?:di|dim|din|dik|dilar)?|teslim et(?:ti|tim|tin|tik|tiler)?|emanetini al(?:di|dim|din|dik|dilar)?|cikis|boz(?:du|dum|dun|duk|dular)?|bozdur(?:du|dum|dun|duk|dular)?|sat(?:ti|tim|tin|tik|tilar)?|satti|nakde cevir(?:di|dim|din|dik|diler)?)\b/.test(folded)) {
       next.emanetIslemTipi = 'emanet-al';
-    } else if (/\b(ekle|ekledim|birak|biraktim|yatir|yatirdim|emanet gir|giris|aldim|aldi|aliyorum)\b/.test(folded)) {
+    } else if (/\b(ekle(?:di|dim|din|dik|diler)?|birak(?:ti|tim|tin|tik|tilar|mis|mislar)?|ver(?:di|dim|din|dik|diler)?|teslim et(?:ti|tim|tin|tik|tiler)?|yatir(?:di|dim|din|dik|dilar)?|emanet gir(?:di|dim|din|dik|diler)?|giris|bize birak(?:ti|tim|tin|tilar)?)\b/.test(folded)) {
       next.emanetIslemTipi = 'emanet-birak';
     }
   }
@@ -384,6 +395,16 @@ export function inferDeterministicKatipIntent(userMessage: string): ParsedKatipI
     .replace(/\s+/g, ' ')
     .trim();
   if (!folded) return undefined;
+
+  const typeDelete = /^(.*?)\s+(?:urun(?:u|unu| turu| turunu)?|altin turu)\s+sil(?:\s+.)?$/.exec(folded);
+  if (typeDelete?.[1]?.trim()) {
+    return { intent: 'mutate_type_delete', typeQuery: typeDelete[1].trim() };
+  }
+  if (/^(?:tum |butun )?(?:urun|altin|emanet) turlerini? (?:goster|listele)$/.test(folded)) {
+    return { intent: 'query_type_info' };
+  }
+  const typeLookup = /^(.*?)\s+(?:urununu|urununu|urununu|turunu|altin turunu)\s+(?:bul|goster|ara)$/.exec(folded);
+  if (typeLookup?.[1]?.trim()) return { intent: 'query_type_info', typeQuery: typeLookup[1].trim() };
 
   if (/^(ac|goster|detaylarini goster|musteri detaylarini ac)$/.test(folded)) {
     return { intent: 'query_customer_details', openCustomerDetails: folded === 'ac' };
@@ -477,6 +498,21 @@ export function mergePendingDraftWithIntent(
   snapshot?: LedgerSnapshot,
 ): ParsedKatipIntent {
   if (!draft) return incoming;
+
+  // A complete new command supersedes a pending clarification, even when its
+  // intent matches (e.g. correcting the product in a second delete request).
+  // Keep merging only short slot replies such as "25 gram" or "çeyrek altın".
+  const message = foldTurkishForSearch(userMessage || '');
+  if (message && /\b(sil|silmek|ekle|eklemek|birak|birakti|verdi|iade|geri al|listele|goster|bakiye|emanet|borc)\b/.test(message)) {
+    const incomingType = (incoming.typeQuery || '').trim();
+    const draftType = (draft.typeQuery || '').trim();
+    if (incomingType && draftType && foldTurkishForSearch(incomingType) !== foldTurkishForSearch(draftType)) {
+      return incoming;
+    }
+    if (/\b(sil|silmek|ekle|eklemek|birak|birakti|verdi|iade|geri al|listele|goster|bakiye)\b/.test(message)) {
+      return incoming;
+    }
+  }
 
   const isBareReply =
     incoming.intent === 'unknown' ||
@@ -884,6 +920,16 @@ export function evaluateKatipIntent(params: {
     const inferred = inferDeterministicKatipIntent(userMessage);
     if (inferred) intent = enrichIntentFromUserMessage({ ...intent, ...inferred }, userMessage);
   }
+  const foldedMessage = foldTurkishForSearch(userMessage || '');
+  if (
+    (intent.intent === 'mutate_emanet' || intent.intent === 'mutate_debt') &&
+    /\b(?:emanet birakmadi|emanet vermedi|birakmadi|vermedi|iade etmedi|geri almadi|altin bozmadi|bozmadi|borc vermedi|odeme yapmadi)\b/.test(foldedMessage)
+  ) {
+    return {
+      kind: 'clarification_needed',
+      message: 'Cümlenizde işlemin yapılmadığını belirten bir ifade var. Yanlış kayıt oluşturmamak için işlem hazırlamadım; kayıt yapılmasını istiyorsanız olumlu şekilde yeniden belirtin.',
+    };
+  }
   if (userMessage && !intent.customerQuery) {
     const inferredCustomer = inferCustomerQueryFromMessage(snapshot.customers, userMessage);
     if (inferredCustomer) intent = { ...intent, customerQuery: inferredCustomer };
@@ -909,6 +955,16 @@ export function evaluateKatipIntent(params: {
       message:
         (intent.assistantReply || '').trim() ||
         'Merhaba! Ben KÂTİP. Müşteri, emanet, borç, bakiye ve rapor işlemlerinizde size yardımcı olabilirim.',
+    };
+  }
+
+  if (
+    intent.intent === 'mutate_emanet' &&
+    /\bameliyat\s+(?:birakti|biraktim|birakmis|verdi|etti)\b/.test(foldedMessage)
+  ) {
+    return {
+      kind: 'clarification_needed',
+      message: 'Sesli yazımda “ameliyat bıraktı” olarak algılandı. “Emanet bıraktı” demek istiyorsanız komutu bu şekilde tekrar söyleyin; ardından onaylamanız için kayıt taslağı hazırlayayım.',
     };
   }
 

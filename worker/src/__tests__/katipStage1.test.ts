@@ -6,6 +6,8 @@ import {
   applyKatipConversationContext,
   evaluateKatipIntent,
   mergePendingDraftWithIntent,
+  resolveTypeMatches,
+  inferDeterministicKatipIntent,
   resolveDateBounds,
 } from '../katipCore';
 import { MockRtdbAdapter } from '../rtdbRuleSimulator';
@@ -949,6 +951,61 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
 
     expect(preview.kind).toBe('needs_confirmation');
     expect(preview.pendingAction?.payload.miktar).toBe(25);
+  });
+
+  it('recognizes Turkish deposit and return conjugations without asking for the direction again', () => {
+    const snapshot = createSampleSnapshot();
+    for (const [verb, expected] of [['emanet bıraktı', 'emanet-birak'], ['emanet verdi', 'emanet-birak'], ['geri aldı', 'emanet-al'], ['iade ettik', 'emanet-al']] as const) {
+      const message = `İbrahim 2 gram 22 ayar altın ${verb}.`;
+      const preview = evaluateKatipIntent({
+        intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet', typeQuery: '22 ayar altın' },
+        snapshot,
+        uid: 'u1', source: 'web', actionId: `direction_${expected}_${verb}`, userMessage: message,
+      });
+      expect(preview.kind).not.toBe('clarification_needed');
+      if (preview.kind === 'needs_confirmation') {
+        expect(preview.pendingAction?.payload.islemTipi).toBe(expected);
+      }
+    }
+  });
+
+  it('maps gold sale wording to emanet return and blocks negated mutations', () => {
+    const snapshot = createSampleSnapshot();
+    const sold = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet', typeQuery: '22 ayar altın', amount: 3, amountUnit: 'gram' },
+      snapshot, uid: 'u1', source: 'web', actionId: 'sale_separate', userMessage: 'Ahmet 3 gram bilezik bozdu.',
+    });
+    expect(sold.kind).toBe('needs_confirmation');
+    if (sold.kind === 'needs_confirmation') {
+      expect(sold.pendingAction?.payload.islemTipi).toBe('emanet-al');
+    }
+
+    const negated = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet', typeQuery: '22 ayar altın', amount: 3, amountUnit: 'gram', emanetIslemTipi: 'emanet-birak' },
+      snapshot, uid: 'u1', source: 'web', actionId: 'negated_no_write', userMessage: 'Ahmet emanet bırakmadı.',
+    });
+    expect(negated.kind).toBe('clarification_needed');
+    expect(negated.pendingAction).toBeUndefined();
+
+    const speechTypo = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet', typeQuery: '22 ayar altın', amount: 20, amountUnit: 'gram' },
+      snapshot, uid: 'u1', source: 'web', actionId: 'speech_typo', userMessage: 'Ahmet 20 gram 22 ayar bilezik ameliyat bıraktı.',
+    });
+    expect(speechTypo.kind).toBe('clarification_needed');
+    expect(speechTypo.message).toContain('“ameliyat bıraktı”');
+    expect(speechTypo.pendingAction).toBeUndefined();
+  });
+
+  it('matches reordered catalog names and parses explicit type deletion independently', () => {
+    const types = [
+      { id: 'quarter', isim: 'Çeyrek Altın', takipSekli: 'adet' as const, sembol: 'Q', renk: '', aciklama: '', createdAt: '', updatedAt: '' },
+      { id: 'old-full', isim: 'tam altın eski', takipSekli: 'adet' as const, sembol: 'Au', renk: '', aciklama: '', createdAt: '', updatedAt: '' },
+    ];
+    expect(resolveTypeMatches(types, 'çeyrek')).toEqual([types[0]]);
+    expect(resolveTypeMatches(types, 'eski tam')).toEqual([types[1]]);
+    expect(inferDeterministicKatipIntent('Çeyrek altın ürününü sil')).toMatchObject({
+      intent: 'mutate_type_delete', typeQuery: 'ceyrek altin',
+    });
   });
 
   it('handles conversational chat_response, transaction update, and analytics queries', () => {

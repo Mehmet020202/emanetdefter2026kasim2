@@ -441,7 +441,7 @@ export async function parseKatipIntentWithGemini(
     : '';
   const pendingDraftLine =
     draftSummaryParts.length > 0
-      ? `Bekleyen önceki taslak işlem (müşteri bilgisi olmadan): ${draftSummaryParts.join(', ')}. Kullanıcı sadece eksik alanı (ör. "25 gram", "has altın", "emanet bırak") yanıtlıyorsa önceki intent'i koruyup yeni alanı doldur.`
+      ? `Bekleyen önceki taslak işlem (müşteri bilgisi olmadan): ${draftSummaryParts.join(', ')}. Kullanıcı sadece eksik alanı (ör. "25 gram", "has altın", "emanet bırak") yanıtlıyorsa önceki intent'i koruyup yeni alanı doldur. Açıkça yeni bir komut veriyor veya önceki ürün/müşteri bilgisini düzeltiyorsa eski taslaktan alan taşıma; son mesajı esas al.`
       : '';
 
   const systemInstruction = [
@@ -462,6 +462,10 @@ export async function parseKatipIntentWithGemini(
     ...(recentMessagesLine ? [recentMessagesLine] : []),
     'Emanet bırakma/ekleme/alma-emanet-olarak için intent="mutate_emanet", emanetIslemTipi="emanet-birak" kullan.',
     'Emanet iade/geri alma/teslim etme için intent="mutate_emanet", emanetIslemTipi="emanet-al" kullan.',
+    'Türkçe fiil çekimlerini tanı: "bıraktı/bıraktım/bırakmış", "verdi/teslim etti" emanet-birak; "aldı/geri aldı/iade etti/teslim aldık/geri verdik" emanet-al anlamına gelir. Kullanıcı hem miktarı hem ürünü hem bu yön fiillerinden birini söylediyse yönü boş bırakma ve tekrar sorma.',
+    'Bu uygulamanın iş kuralında müşterinin altınını "bozması/bozdurması", "satması" veya "nakde çevirmesi" emanet çıkışı/iadesi anlamına gelir; intent="mutate_emanet", emanetIslemTipi="emanet-al" kullan. Olumsuz fiiller ("bırakmadı", "vermedi", "iade etmedi", "bozmadı") finansal kayıt yapılmadığını ifade eder; bunlardan kayıt oluşturma.',
+    'Tür adlarını sadece aktif katalogdaki gerçek türlerle eşleştir. Kullanıcı sözcük sırasını değiştirebilir veya kısa ad kullanabilir ("eski tam" -> katalogda varsa "tam altın eski", "çeyrek" -> katalogda varsa "Çeyrek Altın"). Birden fazla eşleşmede seçim uydurma; typeQuery alanını belirsiz bırak. Açık ürün adı yeni mesajda önceki taslaktaki addan farklıysa yeni mesajdaki adı kullan.',
+    'Ses tanıma kaynaklı olası yazım hatalarında bağlama bak. Örneğin "İbrahim 20 gram 22 ayar bilezik ameliyat bıraktı" ifadesindeki "ameliyat" muhtemelen "emanet" olabilir; bunu kesinmiş gibi varsayma. Diğer alanlar açık olsa da sözcük doğruluğu belirsizse intent="clarification_needed" veya eksik alanla mutate_emanet ver ve kullanıcıya yalnızca bu terimi teyit ettir.',
     'Borç verme/borç yazma için intent="mutate_debt", borcIslemTipi="borc-ver" kullan.',
     'Borç ödeme/tahsilat için intent="mutate_debt", borcIslemTipi="borc-ode" kullan.',
     'ÇOK ÖNEMLİ: Cümledeki sayısal miktarı ve birimini ayrı alanlara yaz: "25 gram" -> amount:25, amountUnit:"gram"; "12,5 gr" -> amount:12.5, amountUnit:"gram"; "2 kilogram" -> amount:2, amountUnit:"kilogram"; "5000 TL" -> amount:5000, amountUnit:"TL". "Yarım gram" -> 0.5 gram, "çeyrek kilogram" -> 0.25 kilogram. "Yarım altın" ve "çeyrek altın" ise birim belirtilmediğinde ürün adıdır, amount üretme. typeQuery yalnızca aktif katalogdaki tür adını içersin.',

@@ -79,3 +79,9 @@ Projede `netlify.toml` ve `public/_redirects` hazırdır:
 3. **Publish directory:** `dist`
 4. **Site configuration > Environment variables** bölümüne tüm `VITE_FIREBASE_*` değişkenlerini ekleyin.
 5. Dağıtımı tetikleyin. SPA yönlendirmesi (`/* -> /index.html 200`) ve güvenlik başlıkları `netlify.toml` üzerinden otomatik uygulanır.
+
+## Telegram Bot Bağlantısı
+
+Cloudflare Worker ayarlarında `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `ALLOWED_TELEGRAM_USER_IDS` ve `TELEGRAM_FIREBASE_UID` gizli değişkenleri bulunmalıdır. `TELEGRAM_WEBHOOK_SECRET`, Telegram webhook isteğini doğrulamak için kullanılır; `ALLOWED_TELEGRAM_USER_IDS` botu kullanmasına izin verilen Telegram hesap numaralarını, `TELEGRAM_FIREBASE_UID` ise bu Telegram hesabının defter sahibi Firebase UID değerini içerir.
+
+Worker dağıtıldıktan sonra webhook’u bir kez kaydedin. `/telegram/setup-webhook` uç noktasına POST isteği gönderin ve `X-Telegram-Setup-Secret` başlığında Cloudflare’daki `TELEGRAM_WEBHOOK_SECRET` değerini kullanın. Worker, kendi adresindeki `/telegram/webhook` yolunu ve aynı doğrulama gizlisini Telegram’a kaydeder. Gizli değerleri sohbetlerde veya herkese açık depolarda paylaşmayın.

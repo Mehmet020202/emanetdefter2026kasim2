@@ -7,6 +7,7 @@ import type { LedgerCommand } from './ledgerContract';
 import {
   extractTelegramActor,
   parseAllowedTelegramIds,
+  registerTelegramWebhook,
   verifyTelegramWebhookSecret,
   type TelegramUpdatePayload,
 } from './telegramHandler';
@@ -247,6 +248,30 @@ export default {
         200,
         corsHeaders,
       );
+    }
+
+    if (url.pathname === '/telegram/setup-webhook' && request.method === 'POST') {
+      const setupAuthorized = await verifyTelegramWebhookSecret(
+        request.headers.get('X-Telegram-Setup-Secret'),
+        env.TELEGRAM_WEBHOOK_SECRET,
+      );
+      if (!setupAuthorized) {
+        return apiJson({ ok: false, error: 'Telegram kurulum anahtarı geçersiz.' }, 401);
+      }
+      try {
+        await registerTelegramWebhook({
+          botToken: env.TELEGRAM_BOT_TOKEN || '',
+          webhookSecret: env.TELEGRAM_WEBHOOK_SECRET || '',
+          webhookUrl: `${url.origin}/telegram/webhook`,
+          baseUrl: env.TELEGRAM_API_BASE_URL,
+        });
+        return apiJson({ ok: true, message: 'Telegram webhook kaydedildi.' });
+      } catch (err) {
+        return apiJson(
+          { ok: false, error: getSafeKatipErrorMessage(err, 'Telegram webhook kaydedilemedi.') },
+          502,
+        );
+      }
     }
 
     if (url.pathname === '/telegram/webhook' && request.method === 'POST') {

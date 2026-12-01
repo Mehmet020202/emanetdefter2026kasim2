@@ -4,6 +4,41 @@ import type { CustomerStatementData } from './types';
 
 export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
 
+export async function registerTelegramWebhook(params: {
+  botToken: string;
+  webhookSecret: string;
+  webhookUrl: string;
+  baseUrl?: string;
+  fetchFn?: FetchLike;
+}): Promise<void> {
+  const token = params.botToken.trim();
+  const secret = params.webhookSecret.trim();
+  const webhookUrl = params.webhookUrl.trim();
+  if (!token) throw new Error('TELEGRAM_BOT_TOKEN yapılandırılmamış.');
+  if (!secret) throw new Error('TELEGRAM_WEBHOOK_SECRET yapılandırılmamış.');
+  if (!/^https:\/\//i.test(webhookUrl)) throw new Error('Telegram webhook adresi HTTPS olmalıdır.');
+
+  const baseUrl = (params.baseUrl || DEFAULT_TELEGRAM_API_BASE_URL).trim().replace(/\/+$/g, '');
+  const fetchFn = params.fetchFn ?? fetch;
+  const response = await fetchFn(`${baseUrl}/bot${token}/setWebhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: webhookUrl,
+      secret_token: secret,
+      allowed_updates: ['message', 'callback_query'],
+    }),
+  });
+  if (!response.ok) {
+    throw new TelegramClientError(`Telegram webhook kaydedilemedi (HTTP ${response.status}).`, response.status);
+  }
+
+  const payload = (await response.json().catch(() => null)) as { ok?: unknown } | null;
+  if (payload?.ok !== true) {
+    throw new TelegramClientError('Telegram webhook kaydını onaylamadı. Bot tokenını kontrol edin.');
+  }
+}
+
 export class TelegramClientError extends Error {
   public readonly statusCode: number;
 

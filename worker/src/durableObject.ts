@@ -1011,11 +1011,22 @@ export class KatipCoordinatorDO {
         if (text === '/start' || text === '/yardim' || text === '/help') {
           const helpText = [
             'Merhaba! Ben KÂTİP (Emanet Defteri Asistanı).',
-            'Örnek komutlar:',
+            'Defterde yapabileceklerim:',
+            '• Müşteri bulma, ekleme, iletişim bilgisi güncelleme ve detaylarını gösterme',
+            '• Emanet/borç/net bakiye, müşteri hareketleri, ekstre ve dönem raporları',
+            '• Onayınızla emanet bırakma/iade, borç ekleme/ödeme; kayıt ve tür güncelleme/silme',
+            '• Tema ve yedekleme tercihlerini görme/değiştirme; çöp kutusunu yönetme',
+            '• En yüksek emanet/borç sıralaması, müşteri karşılaştırması, eksik iletişim ve hareketsiz müşteri analizi',
+            'Daha iyi anlamam için düzeltme yapabilir veya önceki mesajınıza "onun", "aynısı" diyerek devam edebilirsiniz.',
+            'Örnekler:',
             '• "Ahmet Yılmaz bakiyesi ne?"',
+            '• "Ahmet Yılmaz şu anda hangi emanetlere sahip?"',
+            '• "Ahmet Yılmaz son 5 hareketini göster"',
             '• "Ahmet Yılmaz 10 gram has altın emanet ekle"',
             '• "Ahmet Yılmaz 5 gram has altın emanet iade et"',
             '• "Bugün hangi işlemler yapıldı?"',
+            '• "Bu ay en çok borcu olan ilk 5 müşteriyi bul"',
+            '• "Ahmet Yılmaz ile Mehmet Kaya’yı karşılaştır"',
             '• "Ahmet Yılmaz hesap ekstresi hazırla"',
           ].join('\n');
           if (botToken) {
