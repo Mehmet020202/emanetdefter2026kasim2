@@ -58,7 +58,7 @@ export function mapSpeechErrorToTurkish(errorCode: string): string {
   switch (errorCode) {
     case 'not-allowed':
     case 'service-not-allowed':
-      return 'Mikrofon erişim izni verilmedi. Lütfen tarayıcı izinlerinden mikrofonu etkinleştirin.';
+      return 'Tarayıcı ses tanımayı başlatamadı. Site mikrofon iznini, güvenli HTTPS bağlantısını ve mobil tarayıcının ses tanıma desteğini kontrol edin.';
     case 'no-speech':
       return 'Ses algılanamadı. Lütfen mikrofona daha net konuşun ve tekrar deneyin.';
     case 'audio-capture':

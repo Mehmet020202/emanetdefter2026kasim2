@@ -455,7 +455,9 @@ export function inferDeterministicKatipIntent(userMessage: string): ParsedKatipI
   if (/borcu ne|borcunu goster|ne kadar borcu|bana ne borcu|borcu var|ne kadar borclu|ne kadar borca|hesabina bak|hesabina goster/.test(folded)) {
     return { intent: 'query_customer_balance' };
   }
-  if (/^(peki |onun )?emaneti(?: var| ne kadar| nedir)?$|emanetini goster|emaneti var|emaneti ne kadar|ne emaneti var|hangi urunlerim bulunuyor/.test(folded)) {
+  // "X müşterinin ne emaneti var / emaneti ne?" asks for the current
+  // balance, while explicit history wording below asks for transactions.
+  if (/emanet(?:i|leri) (?:ne|nedir|neler|hangi|ne kadar)|(?:ne|hangi) emanet(?:i|leri) var|emanet(?:ini|lerini) goster|^(?:peki |onun |o musterinin )?emaneti(?: var| ne kadar| nedir)?$|hangi urunlerim bulunuyor/.test(folded)) {
     return { intent: 'query_customer_balance', categoryFilter: 'emanet' };
   }
   if (/musteri bilgileri|musteri detaylari|iletisim bilgileri/.test(folded)) {

@@ -112,7 +112,50 @@ const SAMPLE_COMMANDS: string[] = [
   'Yeni altın türü oluştur, 22 ayar Trabzon hasır.',
   'Bugün hangi işlemler yapıldı?',
   'Genel bakiye raporu oluştur.',
+  'Bu ay en çok borcu olan ilk 5 müşteriyi göster.',
+  'İletişim bilgisi eksik müşterileri bul.',
+  "Ahmet ile Mehmet'in net bakiyesini karşılaştır.",
 ];
+
+const KATIP_CHAT_STORAGE_PREFIX = 'katip-chat-v1:';
+
+function readSavedKatipChat(ownerUid: string): { conversationId: string; messages: KatipChatEntry[] } | null {
+  if (!ownerUid || typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${KATIP_CHAT_STORAGE_PREFIX}${ownerUid}`);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as { conversationId?: unknown; messages?: unknown };
+    const conversationId =
+      typeof saved.conversationId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(saved.conversationId)
+        ? saved.conversationId
+        : createKatipConversationId();
+    const messages = Array.isArray(saved.messages)
+      ? saved.messages
+          .filter(
+            (entry): entry is KatipChatEntry =>
+              Boolean(entry) &&
+              typeof entry === 'object' &&
+              ((entry as KatipChatEntry).role === 'user' ||
+                (entry as KatipChatEntry).role === 'assistant') &&
+              typeof (entry as KatipChatEntry).id === 'string' &&
+              typeof (entry as KatipChatEntry).text === 'string' &&
+              typeof (entry as KatipChatEntry).createdAt === 'string',
+          )
+          .slice(-80)
+          .map((entry) => ({
+            id: entry.id,
+            role: entry.role,
+            inputMode: entry.inputMode,
+            text: entry.text,
+            createdAt: entry.createdAt,
+            responseKind: entry.responseKind,
+          }))
+      : [];
+    return { conversationId, messages };
+  } catch {
+    return null;
+  }
+}
 
 interface KatipPanelProps {
   compact?: boolean;
@@ -130,9 +173,11 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const [session, setSession] = useState(() => ({
     ownerUid,
-    conversationId: createKatipConversationId(),
+    conversationId: readSavedKatipChat(ownerUid)?.conversationId ?? createKatipConversationId(),
   }));
-  const [messages, setMessages] = useState<KatipChatEntry[]>([]);
+  const [messages, setMessages] = useState<KatipChatEntry[]>(
+    () => readSavedKatipChat(ownerUid)?.messages ?? [],
+  );
   const [inputText, setInputText] = useState('');
   const [interimVoiceText, setInterimVoiceText] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -153,11 +198,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   useEffect(() => {
     if (sessionRef.current.ownerUid === ownerUid) return;
-    const nextSession = { ownerUid, conversationId: createKatipConversationId() };
+    const savedChat = readSavedKatipChat(ownerUid);
+    const nextSession = {
+      ownerUid,
+      conversationId: savedChat?.conversationId ?? createKatipConversationId(),
+    };
     sessionRef.current = nextSession;
     sessionVersionRef.current += 1;
     setSession(nextSession);
-    setMessages([]);
+    setMessages(savedChat?.messages ?? []);
     setInputText('');
     setVoiceError(null);
     setIsSending(false);
@@ -170,6 +219,28 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     stopTurkishSpeech();
     setSpeakingMessageId(null);
   }, [ownerUid]);
+
+  useEffect(() => {
+    if (!session.ownerUid || session.ownerUid !== ownerUid || typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(
+        `${KATIP_CHAT_STORAGE_PREFIX}${session.ownerUid}`,
+        JSON.stringify({
+          conversationId: session.conversationId,
+          messages: messages.slice(-80).map(({ id, role, inputMode, text, createdAt, responseKind }) => ({
+            id,
+            role,
+            inputMode,
+            text,
+            createdAt,
+            responseKind,
+          })),
+        }),
+      );
+    } catch {
+      // Keep the chat usable if browser storage is full or unavailable.
+    }
+  }, [session, messages, ownerUid]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });

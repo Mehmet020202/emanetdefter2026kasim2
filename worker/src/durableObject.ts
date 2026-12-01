@@ -688,7 +688,7 @@ export class KatipCoordinatorDO {
             recentUserMessages: [
               ...(previousContext?.recentUserMessages || []),
               params.message,
-            ].slice(-6),
+            ].slice(-20),
             pendingDraft: undefined,
             pendingActionId: pendingAction.actionId,
           });
@@ -710,7 +710,7 @@ export class KatipCoordinatorDO {
             recentUserMessages: [
               ...(previousContext?.recentUserMessages || []),
               params.message,
-            ].slice(-6),
+            ].slice(-20),
             pendingDraft:
               evaluated.preview.kind === 'clarification_needed' && isDraftIntent
                 ? evaluated.intent

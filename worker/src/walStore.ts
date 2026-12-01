@@ -16,7 +16,7 @@ import type {
 } from './types';
 import { isKatipIntentType } from './types';
 
-export const KATIP_CONVERSATION_TTL_MS = 30 * 60 * 1000;
+export const KATIP_CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000;
 
 function conversationKey(uid: string, source: KatipSource, conversationId: string): string {
   return JSON.stringify([uid, source, conversationId]);
@@ -86,7 +86,7 @@ function mapConversationRow(
     recentUserMessages: Array.isArray(state.recentUserMessages)
       ? state.recentUserMessages
           .filter((message): message is string => typeof message === 'string')
-          .slice(-6)
+          .slice(-20)
       : undefined,
     pendingDraft:
       readPendingDraft(state.pendingDraft) ?? parseStoredDraft(row.pending_draft_json),
@@ -464,7 +464,7 @@ export class SqliteWalStore implements WalStore {
       customerCandidateIds: input.customerCandidateIds,
       lastResultKind: input.lastResultKind,
       lastDateFilter: input.lastDateFilter,
-      recentUserMessages: input.recentUserMessages?.slice(-6),
+      recentUserMessages: input.recentUserMessages?.slice(-20),
       pendingDraft: input.pendingDraft,
       pendingActionId: input.pendingActionId,
     });
@@ -728,7 +728,7 @@ export class InMemoryWalStore implements WalStore {
       lastIntent: input.lastIntent,
       lastResultKind: input.lastResultKind,
       lastDateFilter: input.lastDateFilter,
-      recentUserMessages: input.recentUserMessages?.slice(-6),
+      recentUserMessages: input.recentUserMessages?.slice(-20),
       pendingDraft: input.pendingDraft ? { ...input.pendingDraft } : undefined,
       pendingActionId: input.pendingActionId,
       updatedAt: now,
