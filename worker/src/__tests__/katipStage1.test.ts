@@ -1017,6 +1017,22 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
     }
   });
 
+  it('expands bin TL and selects the sole active TL type for an emanet deposit', () => {
+    const snapshot = createSampleSnapshot();
+    snapshot.customers[0].soyad = 'Altuğ';
+    const message = 'Ahmet Altuğ 400 bin TL emanet bıraktı.';
+    const preview = evaluateKatipIntent({
+      intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet Altuğ' },
+      snapshot, uid: 'u1', source: 'web', actionId: 'four_hundred_thousand_tl', userMessage: message,
+    });
+    expect(preview.kind).toBe('needs_confirmation');
+    if (preview.kind === 'needs_confirmation') {
+      expect(preview.pendingAction?.payload.miktar).toBe(400000);
+      expect(preview.pendingAction?.payload.turId).toBe('t_tl');
+      expect(preview.pendingAction?.payload.islemTipi).toBe('emanet-birak');
+    }
+  });
+
   it('matches reordered catalog names and parses explicit type deletion independently', () => {
     const types = [
       { id: 'quarter', isim: 'Çeyrek Altın', takipSekli: 'adet' as const, sembol: 'Q', renk: '', aciklama: '', createdAt: '', updatedAt: '' },

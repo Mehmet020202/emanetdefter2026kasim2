@@ -293,7 +293,15 @@ export function enrichIntentFromUserMessage(
   const next: ParsedKatipIntent = { ...intent };
   const folded = foldTurkishForSearch(msg);
 
-  const extractAmount = (): { amount: number; amountUnit?: ParsedKatipIntent['amountUnit'] } | undefined => {
+  const extractAmount = (): { amount: number; amountUnit?: ParsedKatipIntent['amountUnit']; magnitude?: boolean } | undefined => {
+    const scaledCurrency = /\b(\d+(?:[.,]\d+)?)\s*(bin|milyon)\s*(tl|lira(?:si)?|turk lirasi|₺)\b/i.exec(folded);
+    if (scaledCurrency) {
+      const base = Number(scaledCurrency[1].replace(',', '.'));
+      const multiplier = scaledCurrency[2] === 'milyon' ? 1_000_000 : 1_000;
+      if (Number.isFinite(base) && base > 0) {
+        return { amount: base * multiplier, amountUnit: 'TL', magnitude: true };
+      }
+    }
     const unitMatch = /(?:^|\s)(\d+(?:[.,]\d+)?)\s*(kilogram|kg|gram|gr|g|adet|ad|tane|tl|lira|₺)(?:lik|lu|li)?\b/i.exec(
       msg,
     );
@@ -334,7 +342,7 @@ export function enrichIntentFromUserMessage(
   if (next.intent === 'mutate_emanet' || next.intent === 'mutate_debt') {
     const extracted = extractAmount();
     if (extracted) {
-      if (next.amount === undefined || next.amount === null) next.amount = extracted.amount;
+      if (extracted.magnitude || next.amount === undefined || next.amount === null) next.amount = extracted.amount;
       if (!next.amountUnit && extracted.amountUnit) next.amountUnit = extracted.amountUnit;
     }
   }
@@ -343,7 +351,7 @@ export function enrichIntentFromUserMessage(
     const existingUpdate = next.transactionUpdate ? { ...next.transactionUpdate } : {};
     const extracted = extractAmount();
     if (extracted) {
-      if (existingUpdate.amount === undefined || existingUpdate.amount === null) {
+      if (extracted.magnitude || existingUpdate.amount === undefined || existingUpdate.amount === null) {
         existingUpdate.amount = extracted.amount;
       }
       if (!next.amountUnit && extracted.amountUnit) next.amountUnit = extracted.amountUnit;
@@ -2929,7 +2937,7 @@ export function evaluateKatipIntent(params: {
   }
 
   let typeQuery = (intent.typeQuery || '').trim();
-  if (!typeQuery && intent.intent === 'mutate_debt' && intent.amountUnit === 'TL') {
+  if (!typeQuery && (intent.intent === 'mutate_debt' || intent.intent === 'mutate_emanet') && intent.amountUnit === 'TL') {
     const tlTypes = snapshot.emanetTypes.filter((type) => normalizeTakipSekli(type.takipSekli) === 'TL');
     if (tlTypes.length === 1) typeQuery = tlTypes[0].isim;
   }
