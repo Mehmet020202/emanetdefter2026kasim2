@@ -352,7 +352,7 @@ export function enrichIntentFromUserMessage(
   }
 
   if (next.intent === 'mutate_emanet' && !next.emanetIslemTipi) {
-    if (/\b(iade(?:\w*)?|iade et(?:ti|tim|tin|tik|tiler)?|geri al(?:di|dim|din|dik|dilar)?|geri ver(?:di|dim|din|dik|diler)?|teslim al(?:di|dim|din|dik|dilar)?|teslim et(?:ti|tim|tin|tik|tiler)?|emanetini al(?:di|dim|din|dik|dilar)?|cikis|boz(?:du|dum|dun|duk|dular)?|bozdur(?:du|dum|dun|duk|dular)?|sat(?:ti|tim|tin|tik|tilar)?|satti|nakde cevir(?:di|dim|din|dik|diler)?)\b/.test(folded)) {
+    if (/\b(iade(?:\w*)?|iade et(?:ti|tim|tin|tik|tiler)?|geri al(?:di|dim|din|dik|dilar)?|geri ver(?:di|dim|din|dik|diler)?|teslim al(?:di|dim|din|dik|dilar)?|teslim et(?:ti|tim|tin|tik|tiler)?|emanetini al(?:di|dim|din|dik|dilar)?|gotur(?:du|dum|dun|duk|duler|dular)?|cikis|boz(?:du|dum|dun|duk|dular)?|bozdur(?:du|dum|dun|duk|dular)?|sat(?:ti|tim|tin|tik|tilar)?|satti|nakde cevir(?:di|dim|din|dik|diler)?)\b/.test(folded)) {
       next.emanetIslemTipi = 'emanet-al';
     } else if (/\b(ekle(?:di|dim|din|dik|diler)?|birak(?:ti|tim|tin|tik|tilar|mis|mislar)?|ver(?:di|dim|din|dik|diler)?|teslim et(?:ti|tim|tin|tik|tiler)?|yatir(?:di|dim|din|dik|dilar)?|emanet gir(?:di|dim|din|dik|diler)?|giris|bize birak(?:ti|tim|tin|tilar)?)\b/.test(folded)) {
       next.emanetIslemTipi = 'emanet-birak';
@@ -360,9 +360,9 @@ export function enrichIntentFromUserMessage(
   }
 
   if (next.intent === 'mutate_debt' && !next.borcIslemTipi) {
-    if (/\b(ode|odedim|odedi|oduyor|odemek|odeme|tahsil|kapat)\b/.test(folded)) {
+    if (/\b(ode|odedim|odedin|odedi|odedik|odediler|oduyor|odemek|odeme|tahsil|kapat)\b/.test(folded)) {
       next.borcIslemTipi = 'borc-ode';
-    } else if (/\b(ver|verdim|verdi|veriyor|yaz|yazdim|ekle|ekledim|borclandir)\b/.test(folded)) {
+    } else if (/\b(ver|verdim|verdi|veriyor|yaz|yazdim|ekle|ekledim|borclan(?:di|dim|dik|dilar)?|borclandir(?:di|dim|dik|dilar)?)\b/.test(folded)) {
       next.borcIslemTipi = 'borc-ver';
     }
   }

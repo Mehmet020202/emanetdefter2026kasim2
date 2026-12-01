@@ -5,6 +5,7 @@ import { base64UrlEncodeJson } from '../firebaseAuth';
 import {
   applyKatipConversationContext,
   evaluateKatipIntent,
+  enrichIntentFromUserMessage,
   mergePendingDraftWithIntent,
   resolveTypeMatches,
   inferDeterministicKatipIntent,
@@ -955,7 +956,7 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
 
   it('recognizes Turkish deposit and return conjugations without asking for the direction again', () => {
     const snapshot = createSampleSnapshot();
-    for (const [verb, expected] of [['emanet bıraktı', 'emanet-birak'], ['emanet verdi', 'emanet-birak'], ['geri aldı', 'emanet-al'], ['iade ettik', 'emanet-al']] as const) {
+    for (const [verb, expected] of [['emanet bıraktı', 'emanet-birak'], ['emanet verdi', 'emanet-birak'], ['geri aldı', 'emanet-al'], ['iade ettik', 'emanet-al'], ['emanetini götürdü', 'emanet-al']] as const) {
       const message = `İbrahim 2 gram 22 ayar altın ${verb}.`;
       const preview = evaluateKatipIntent({
         intent: { intent: 'mutate_emanet', customerQuery: 'Ahmet', typeQuery: '22 ayar altın' },
@@ -994,6 +995,26 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
     expect(speechTypo.kind).toBe('clarification_needed');
     expect(speechTypo.message).toContain('“ameliyat bıraktı”');
     expect(speechTypo.pendingAction).toBeUndefined();
+  });
+
+  it('maps borçlandı to debt issuance and borcunu ödedi to debt payment', () => {
+    const snapshot = createSampleSnapshot();
+    for (const [message, expected, typeQuery] of [
+      ['Ahmet 100 TL borçlandı.', 'borc-ver', 'Türk Lirası'],
+      ['Ahmet 100 TL borcunu ödedi.', 'borc-ode', 'Türk Lirası'],
+    ] as const) {
+      const intent = enrichIntentFromUserMessage({
+        intent: 'mutate_debt', customerQuery: 'Ahmet', typeQuery, amount: 100, amountUnit: 'TL',
+      }, message);
+      expect(intent.borcIslemTipi).toBe(expected);
+      const preview = evaluateKatipIntent({
+        intent, snapshot, uid: 'u1', source: 'web', actionId: `debt_${expected}`, userMessage: message,
+      });
+      expect(preview.kind).toBe('needs_confirmation');
+      if (preview.kind === 'needs_confirmation') {
+        expect(preview.pendingAction?.payload.islemTipi).toBe(expected);
+      }
+    }
   });
 
   it('matches reordered catalog names and parses explicit type deletion independently', () => {
