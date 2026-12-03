@@ -10,9 +10,11 @@ import {
   applyKatipConversationContext,
   enrichIntentFromUserMessage,
   evaluateKatipIntent,
+  foldTurkishForSearch,
   inferCustomerQueryFromMessage,
   inferDeterministicKatipIntent,
   mergePendingDraftWithIntent,
+  resolveCustomerMatches,
 } from './katipCore';
 import type { KatipApiResponse, LedgerCommand, LedgerCommandResult } from './ledgerContract';
 import { FirebaseRtdbRestClient } from './rtdbRestClient';
@@ -116,10 +118,21 @@ function isCustomerPhoneReply(value: string): boolean {
     /^[+\d\s().-]{10,}$/.test(value.trim());
 }
 
+function isCustomerDuplicateReply(value: string): boolean {
+  return /^(yeni kisi|farkli kisi|ayri kisi|yeni kisi olsun|farkli kisi olsun|ayni kisi|ayni kisi olsun|aynisi|mevcut kisi|mevcut kayit|var olan kayit)$/.test(foldControlText(value));
+}
+
 function isWaitingForCustomerPhone(context: KatipConversationContext | null | undefined): boolean {
   return context?.pendingDraft?.intent === 'mutate_customer_add' &&
     !(context.pendingDraft.newCustomer?.telefon || '').trim() &&
-    context.pendingDraft.customerPhonePreference !== 'no';
+    context.pendingDraft.customerPhonePreference !== 'no' &&
+    (!context.pendingDraft.customerDuplicateCheckAsked || Boolean(context.pendingDraft.customerDuplicatePreference));
+}
+
+function isWaitingForCustomerDuplicate(context: KatipConversationContext | null | undefined): boolean {
+  return context?.pendingDraft?.intent === 'mutate_customer_add' &&
+    context.pendingDraft.customerDuplicateCheckAsked === true &&
+    !context.pendingDraft.customerDuplicatePreference;
 }
 
 function isReset(value: string): boolean {
@@ -356,11 +369,13 @@ export class KatipCoordinatorDO {
         : undefined;
 
       const deterministicIntent = inferDeterministicKatipIntent(params.message);
-      const phoneFollowUp = isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message);
+      const draftFollowUp =
+        (isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message)) ||
+        (isWaitingForCustomerDuplicate(previousContext) && isCustomerDuplicateReply(params.message));
       let rawParsedIntent: ParsedKatipIntent;
       if (deterministicIntent) {
         rawParsedIntent = deterministicIntent;
-      } else if (phoneFollowUp) {
+      } else if (draftFollowUp) {
         // The server-side pending draft supplies the customer. No Gemini round-trip is needed.
         rawParsedIntent = { intent: 'unknown' };
       } else {
@@ -411,8 +426,28 @@ export class KatipCoordinatorDO {
         snapshot,
         previousActiveCustomerId: previousContext?.activeCustomerId,
       });
+      let intentForPreview = contextual.intent;
+      if (
+        intentForPreview.intent === 'mutate_customer_add' &&
+        intentForPreview.newCustomer?.ad &&
+        intentForPreview.newCustomer?.soyad &&
+        !intentForPreview.customerDuplicatePreference
+      ) {
+        const requestedName = foldTurkishForSearch(
+          `${intentForPreview.newCustomer.ad} ${intentForPreview.newCustomer.soyad}`,
+        );
+        const closeExisting = resolveCustomerMatches(
+          snapshot.customers,
+          `${intentForPreview.newCustomer.ad} ${intentForPreview.newCustomer.soyad}`,
+        ).some((customer) =>
+          foldTurkishForSearch(`${customer.ad} ${customer.soyad}`) !== requestedName,
+        );
+        if (closeExisting) {
+          intentForPreview = { ...intentForPreview, customerDuplicateCheckAsked: true };
+        }
+      }
       const preview = evaluateKatipIntent({
-        intent: contextual.intent,
+        intent: intentForPreview,
         snapshot,
         uid: params.uid,
         source: params.source,
@@ -422,7 +457,7 @@ export class KatipCoordinatorDO {
 
       return {
         preview,
-        intent: contextual.intent,
+        intent: intentForPreview,
         activeCustomerId: contextual.activeCustomerId,
         customerCandidateIds: contextual.customerCandidateIds,
       };
@@ -597,10 +632,12 @@ export class KatipCoordinatorDO {
     }
 
     let response: KatipApiResponse | undefined;
-    const phoneFollowUp = isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message);
+    const draftFollowUp =
+      (isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message)) ||
+      (isWaitingForCustomerDuplicate(previousContext) && isCustomerDuplicateReply(params.message));
     if (isReset(params.message)) {
       response = await this.resetConversation(params);
-    } else if (isConfirmation(params.message) && !phoneFollowUp) {
+    } else if (isConfirmation(params.message) && !draftFollowUp) {
       if (previousContext?.pendingActionId) {
         response = await this.decidePendingAction({
           ...params,
@@ -617,7 +654,7 @@ export class KatipCoordinatorDO {
           details: { conversationId: params.conversationId },
         };
       }
-    } else if (isCancellation(params.message) && !phoneFollowUp) {
+    } else if (isCancellation(params.message) && !draftFollowUp) {
       if (previousContext?.pendingActionId) {
         response = await this.decidePendingAction({
           ...params,

@@ -22,6 +22,7 @@ import {
   resetKatipConversation,
   resolveKatipCancellationState,
   sendKatipMessage,
+  transcribeKatipAudio,
   type KatipApiResponse,
   type KatipClientOptions,
   type KatipStatementPayload,
@@ -188,6 +189,10 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
 
   const voiceSessionRef = useRef<VoiceRecognitionSession | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const mediaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const sendLockRef = useRef(false);
   const resetLockRef = useRef(false);
@@ -216,6 +221,14 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     resetOperationRef.current += 1;
     actionLockSetRef.current.clear();
     voiceSessionRef.current?.abort();
+    if (mediaTimerRef.current) clearTimeout(mediaTimerRef.current);
+    if (mediaRecorderRef.current?.state === 'recording') {
+      mediaRecorderRef.current.onstop = null;
+      mediaRecorderRef.current.stop();
+    }
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
     stopTurkishSpeech();
     setSpeakingMessageId(null);
   }, [ownerUid]);
@@ -249,6 +262,12 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   useEffect(() => {
     return () => {
       voiceSessionRef.current?.abort();
+      if (mediaTimerRef.current) clearTimeout(mediaTimerRef.current);
+      if (mediaRecorderRef.current?.state === 'recording') {
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
       stopTurkishSpeech();
     };
   }, []);
@@ -371,15 +390,69 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     [clientOptions, autoSpeak, ttsSupported, toast, navigate],
   );
 
-  const handleToggleMicrophone = () => {
-    if (!sttSupported) {
-      setVoiceError(
-        'Tarayıcınız Türkçe ses tanıma (Web Speech API) özelliğini desteklemiyor. Komutlarınızı alttaki kutuya yazabilirsiniz.',
-      );
+  const startMediaRecording = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('Bu tarayıcı mikrofon kaydını desteklemiyor. Komutunuzu yazabilirsiniz.');
       return;
     }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+        .find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      mediaChunksRef.current = [];
+      recorder.ondataavailable = (event) => { if (event.data.size) mediaChunksRef.current.push(event.data); };
+      recorder.onerror = () => {
+        setVoiceError('Ses kaydı başlatılamadı. Telefon ayarlarında Chrome mikrofon iznini kontrol edin.');
+        setIsListening(false);
+      };
+      recorder.onstop = () => {
+        if (mediaTimerRef.current) clearTimeout(mediaTimerRef.current);
+        mediaTimerRef.current = null;
+        const blob = new Blob(mediaChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setIsListening(false);
+        if (!blob.size) {
+          setVoiceError('Ses algılanamadı. Mikrofona daha net konuşup tekrar deneyin.');
+          return;
+        }
+        setVoiceError(null);
+        setInterimVoiceText('Ses çözümleniyor...');
+        void transcribeKatipAudio(blob, { ...clientOptions, conversationId: sessionRef.current.conversationId })
+          .then((transcript) => { setInterimVoiceText(''); void submitCommand(transcript, 'voice'); })
+          .catch((err) => {
+            setInterimVoiceText('');
+            setVoiceError(err instanceof Error ? err.message : 'Ses kaydı çözümlenemedi.');
+          });
+      };
+      recorder.start();
+      setIsListening(true);
+      setVoiceError(null);
+      mediaTimerRef.current = setTimeout(() => {
+        if (recorder.state === 'recording') recorder.stop();
+      }, 15000);
+    } catch (err) {
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      setIsListening(false);
+      const name = err instanceof DOMException ? err.name : '';
+      setVoiceError(name === 'NotAllowedError'
+        ? 'Mikrofon izni kapalı. Samsung Ayarları > Uygulamalar > Chrome > İzinler > Mikrofon bölümünden izin verin.'
+        : 'Mikrofon açılamadı. Chrome site ayarlarından mikrofon iznini kontrol edin.');
+    }
+  };
 
+  const handleToggleMicrophone = () => {
     if (isListening) {
+      if (mediaRecorderRef.current) {
+        if (mediaTimerRef.current) clearTimeout(mediaTimerRef.current);
+        if (mediaRecorderRef.current.state === 'recording') mediaRecorderRef.current.stop();
+        return;
+      }
       voiceSessionRef.current?.stop();
       voiceSessionRef.current = null;
       setIsListening(false);
@@ -391,6 +464,11 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     setSpeakingMessageId(null);
     setVoiceError(null);
     setInterimVoiceText('');
+
+    if (!sttSupported) {
+      void startMediaRecording();
+      return;
+    }
 
     try {
       setIsListening(true);
@@ -409,6 +487,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           setIsListening(false);
           voiceSessionRef.current = null;
           setVoiceError(errMessage);
+          if (/izin|başlatamadı/i.test(errMessage)) void startMediaRecording();
         },
         onEnd: () => {
           setIsListening(false);
@@ -860,7 +939,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         <div className="border-t border-[#EFEAE0] bg-[#FAF8F4] px-4 py-2 text-xs sm:px-5 dark:border-[#2B2924] dark:bg-[#141311]">
           {isListening && (
             <p className="font-medium text-[#8B6924] dark:text-[#D1AF68]">
-              Türkçe ses dinleniyor... {interimVoiceText ? `“${interimVoiceText}”` : 'Konuşabilirsiniz.'}
+              {mediaRecorderRef.current
+                ? 'Ses kaydediliyor... Bitince mikrofon düğmesine dokunun.'
+                : `Türkçe ses dinleniyor... ${interimVoiceText ? `“${interimVoiceText}”` : 'Konuşabilirsiniz.'}`}
             </p>
           )}
           {voiceError && (
@@ -882,16 +963,14 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
             title={
               sttSupported
                 ? isListening
-                  ? 'Dinlemeyi durdur'
+                  ? 'Dinlemeyi durdur veya kaydı gönder'
                   : 'Türkçe sesli komut ver'
-                : 'Tarayıcı ses tanımayı desteklemiyor'
+                : isListening ? 'Kaydı gönder' : 'Mikrofonla sesli komut ver'
             }
             className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border transition-colors ${
               isListening
                 ? 'border-[#B91C1C] bg-[#B91C1C] text-white dark:border-[#EF4444] dark:bg-[#EF4444]'
-                : sttSupported
-                  ? 'border-[#D5CEC0] bg-[#FAF8F4] text-[#1A1917] hover:border-[#B38B3F] dark:border-[#34322C] dark:bg-[#23221E] dark:text-[#F4F0E8]'
-                  : 'border-[#E5DFD3] bg-[#F5F2EB] text-[#8A8479] dark:border-[#2C2A25] dark:bg-[#1A1916] dark:text-[#6E695F]'
+                : 'border-[#D5CEC0] bg-[#FAF8F4] text-[#1A1917] hover:border-[#B38B3F] dark:border-[#34322C] dark:bg-[#23221E] dark:text-[#F4F0E8]'
             }`}
           >
             {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}

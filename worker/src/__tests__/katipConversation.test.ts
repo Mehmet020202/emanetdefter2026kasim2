@@ -487,6 +487,26 @@ describe('KÂTİP conversational runtime', () => {
     expect(harness.geminiRequests).toHaveLength(0);
   });
 
+  it('checks a near-duplicate customer name before offering a new-customer confirmation', async () => {
+    const harness = await createRuntimeHarness();
+    const message = 'Yeni müşteri olmuştur Ahmet Altig.';
+    const duplicateCheck = await harness.send(message);
+    expect(duplicateCheck.body.kind).toBe('clarification_needed');
+    expect(duplicateCheck.body.message).toContain('Ahmet Altığ');
+    expect(harness.geminiRequests).toHaveLength(0);
+    expect(Object.keys(harness.rtdb.getRawUserStore(OWNER_UID).customers)).toHaveLength(3);
+
+    const differentPerson = await harness.send('Yeni kişi.');
+    expect(differentPerson.body.kind).toBe('clarification_needed');
+    expect(differentPerson.body.message).toContain('telefon numarasını da eklemek ister misiniz');
+    expect(harness.geminiRequests).toHaveLength(0);
+
+    const noPhone = await harness.send('Hayır.');
+    expect(noPhone.body.kind).toBe('needs_confirmation');
+    expect(noPhone.body.summary).toContain('Ahmet Altig');
+    expect(Object.keys(harness.rtdb.getRawUserStore(OWNER_UID).customers)).toHaveLength(3);
+  });
+
   it('prepares and confirms an emanet deposit with kilogram-to-gram normalization', async () => {
     const harness = await createRuntimeHarness();
     harness.setIntent("Ahmet'e 1 kilogram has altın emanet ekle.", {

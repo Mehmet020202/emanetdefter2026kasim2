@@ -365,6 +365,11 @@ export function enrichIntentFromUserMessage(
 
   if (next.intent === 'mutate_customer_add' && next.newCustomer) {
     next.newCustomer = { ...next.newCustomer };
+    if (/^(yeni kisi|farkli kisi|ayri kisi|yeni kisi olsun|farkli kisi olsun)$/.test(folded)) {
+      next.customerDuplicatePreference = 'new';
+    } else if (/^(ayni kisi|ayni kisi olsun|aynisi|mevcut kisi|mevcut kayit|var olan kayit)$/.test(folded)) {
+      next.customerDuplicatePreference = 'existing';
+    }
     if (/^(hayir|yok|istemiyorum|gerek yok|numara yok|telefon yok|olmasin|eklemeyelim|girmeyelim)$/.test(folded) || /\b(?:telefon|numara).{0,24}\b(?:yok|istemiyorum|istemiyoruz|gerek yok|olmasin|eklemeyelim|girmeyelim)\b/.test(folded)) {
       next.customerPhonePreference = 'no';
     } else {
@@ -714,6 +719,8 @@ export function mergePendingDraftWithIntent(
         ? { ...draft.newCustomer }
         : undefined,
     customerPhonePreference: incoming.customerPhonePreference || draft.customerPhonePreference,
+    customerDuplicateCheckAsked: incoming.customerDuplicateCheckAsked ?? draft.customerDuplicateCheckAsked,
+    customerDuplicatePreference: incoming.customerDuplicatePreference || draft.customerDuplicatePreference,
     updatedCustomer: incoming.updatedCustomer
       ? { ...draft.updatedCustomer, ...incoming.updatedCustomer }
       : draft.updatedCustomer,
@@ -2606,6 +2613,22 @@ export function evaluateKatipIntent(params: {
       return {
         kind: 'validation_error',
         message: `"${ad} ${soyad}" adında kayıtlı bir müşteri zaten mevcut.`,
+      };
+    }
+
+    const nearDuplicates = resolveCustomerMatches(snapshot.customers, `${ad} ${soyad}`)
+      .filter((customer) => normalizeCustomerName(customer.ad, customer.soyad) !== normalizeCustomerName(ad, soyad));
+    if (nearDuplicates.length > 0 && intent.customerDuplicatePreference !== 'new') {
+      if (intent.customerDuplicatePreference === 'existing') {
+        return {
+          kind: 'query_result',
+          message: `Mevcut müşteri kaydını kullanıyorum: ${nearDuplicates.map((customer) => `${customer.ad} ${customer.soyad}`).join(', ')}. Yeni müşteri oluşturmadım.`,
+        };
+      }
+      intent.customerDuplicateCheckAsked = true;
+      return {
+        kind: 'clarification_needed',
+        message: `Bu ada benzeyen kayıtlı müşteri var: ${nearDuplicates.map((customer) => `${customer.ad} ${customer.soyad}`).join(', ')}. Aynı kişiyse “aynı kişi”, gerçekten başka biriyse “yeni kişi” deyin.`,
       };
     }
 

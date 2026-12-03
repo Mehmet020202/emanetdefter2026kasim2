@@ -435,9 +435,10 @@ export async function parseKatipIntentWithGemini(
       draftSummaryParts.push(`categoryFilter=${params.pendingDraft.categoryFilter}`);
     }
   }
-  const recentMessages = (params.recentUserMessages || []).slice(-20);
+  // Keep enough history to resolve references while bounding the prompt size.
+  const recentMessages = (params.recentUserMessages || []).slice(-12);
   const recentMessagesLine = recentMessages.length
-    ? `Aynı konuşmadaki önceki kullanıcı mesajları (eskiden yeniye): ${recentMessages.map((item) => JSON.stringify(item.slice(0, 1000))).join(' | ')}. Bu bağlamı "onu", "aynısı", "hayır, şunu demek istedim" gibi göndermeleri ve düzeltmeleri anlamak için kullan. Yeni mesajdaki açık kişi, ürün, tarih veya işlem isteği önceki bağlamı geçersiz kılar; eski bir isteği tekrar etme veya tamamlanmış bir işlemi yeniden başlatma.`
+    ? `Aynı konuşmadaki son mesajlar (eskiden yeniye): ${recentMessages.map((item) => JSON.stringify(item.slice(0, 600))).join(' | ')}. Bu bağlamı "onu", "aynısı", "hayır, şunu demek istedim" gibi göndermeleri ve düzeltmeleri anlamak için kullan. Yeni mesajdaki açık kişi, ürün, tarih veya işlem isteği önceki bağlamı geçersiz kılar; eski bir isteği tekrar etme veya tamamlanmış bir işlemi yeniden başlatma.`
     : '';
   const pendingDraftLine =
     draftSummaryParts.length > 0
@@ -522,6 +523,7 @@ export async function parseKatipIntentWithGemini(
         { role: 'user', parts: [{ text: message }] },
       ],
       generationConfig: {
+        maxOutputTokens: 512,
         responseMimeType: 'application/json',
         responseSchema: KATIP_INTENT_RESPONSE_SCHEMA,
       },

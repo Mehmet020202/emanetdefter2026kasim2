@@ -128,6 +128,9 @@ export interface ParsedKatipIntent {
   };
   /** Server-side response state for the optional phone-number question during customer creation. */
   customerPhonePreference?: 'yes' | 'no';
+  /** Requires an explicit choice before creating a near-duplicate customer name. */
+  customerDuplicateCheckAsked?: boolean;
+  customerDuplicatePreference?: 'existing' | 'new';
   updatedCustomer?: {
     ad?: string;
     soyad?: string;

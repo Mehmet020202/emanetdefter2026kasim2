@@ -1,7 +1,7 @@
 import { KatipCoordinatorDO, type WorkerEnv } from './durableObject';
 import { getSafeKatipErrorMessage } from './errors';
 import { AuthVerificationError, resolveVerifiedUid } from './firebaseAuth';
-import { resolveGeminiModel } from './geminiClient';
+import { resolveGeminiModel, transcribeKatipAudioWithGemini } from './geminiClient';
 import { DEFAULT_GOOGLE_JWKS_URL, GoogleJwksVerifier } from './jwksClient';
 import type { LedgerCommand } from './ledgerContract';
 import {
@@ -76,11 +76,43 @@ function extractBearerToken(request: Request): string {
   return match ? match[1].trim() : '';
 }
 
-async function readJsonBody<T = Record<string, unknown>>(request: Request): Promise<T> {
+const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024;
+
+async function readJsonBody<T = Record<string, unknown>>(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<T> {
+  const contentLength = Number(request.headers.get('Content-Length') || 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new AuthVerificationError('İstek gövdesi izin verilen boyutu aşıyor.', 413);
+  }
+  const reader = request.body?.getReader();
+  if (!reader) throw new AuthVerificationError('İstek gövdesi boş.', 400);
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
   try {
-    return (await request.json()) as T;
-  } catch {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new AuthVerificationError('İstek gövdesi izin verilen boyutu aşıyor.', 413);
+      }
+      chunks.push(value);
+    }
+    const body = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return JSON.parse(new TextDecoder().decode(body)) as T;
+  } catch (error) {
+    if (error instanceof AuthVerificationError) throw error;
     throw new AuthVerificationError('Geçersiz JSON istek gövdesi.', 400);
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -356,6 +388,28 @@ export default {
           }),
         });
         return withCors(doRes, corsHeaders);
+      }
+
+      if (url.pathname === '/api/katip/transcribe') {
+        const audioBase64 = typeof body.audioBase64 === 'string' ? body.audioBase64 : '';
+        const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+        if (!audioBase64 || audioBase64.length > 7 * 1024 * 1024) {
+          throw new AuthVerificationError('Ses kaydı boş veya izin verilen boyuttan büyük.', 400);
+        }
+        if (!/^audio\/(webm|ogg|mp4|mpeg|wav|3gpp)(;|$)/i.test(mimeType)) {
+          throw new AuthVerificationError('Bu ses kayıt biçimi desteklenmiyor.', 400);
+        }
+        const transcript = await transcribeKatipAudioWithGemini({
+          apiKey: env.GEMINI_API_KEY,
+          model: env.GEMINI_MODEL,
+          baseUrl: env.GEMINI_API_BASE_URL,
+          audioBase64,
+          mimeType,
+        });
+        if (transcript.length > 4000) {
+          throw new AuthVerificationError('Ses kaydı çok uzun. Lütfen daha kısa bir komut söyleyin.', 400);
+        }
+        return apiJson({ ok: true, transcript }, 200, corsHeaders);
       }
 
       if (url.pathname === '/api/katip/confirm') {

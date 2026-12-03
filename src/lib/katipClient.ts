@@ -537,6 +537,33 @@ export async function sendKatipMessage(
   return data;
 }
 
+export async function transcribeKatipAudio(
+  audio: Blob,
+  options?: KatipClientOptions,
+): Promise<string> {
+  if (!audio.size || audio.size > 5 * 1024 * 1024) {
+    throw new KatipClientError('Ses kaydı boş veya çok uzun. Daha kısa bir komut deneyin.', 400);
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new KatipClientError('Ses kaydı okunamadı.', 400));
+    reader.onload = () => typeof reader.result === 'string'
+      ? resolve(reader.result)
+      : reject(new KatipClientError('Ses kaydı okunamadı.', 400));
+    reader.readAsDataURL(audio);
+  });
+  const audioBase64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const { data } = await postWorkerJson<{ ok: boolean; transcript?: string; message?: string }>(
+    '/api/katip/transcribe',
+    { audioBase64, mimeType: audio.type || 'audio/webm' },
+    options,
+  );
+  if (!data.ok || !data.transcript?.trim()) {
+    throw new KatipClientError(data.message || 'Ses kaydı çözümlenemedi.', 422);
+  }
+  return data.transcript.trim();
+}
+
 export async function confirmKatipAction(
   actionId: string,
   options?: KatipClientOptions,
