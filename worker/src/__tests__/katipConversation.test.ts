@@ -446,12 +446,12 @@ describe('KÂTİP conversational runtime', () => {
 
   it('creates a customer only after explicit confirmation and makes the new customer active', async () => {
     const harness = await createRuntimeHarness();
-    harness.setIntent('Ayşe Demir adına yeni müşteri oluştur.', {
+    harness.setIntent('Ayşe Demir adına yeni müşteri oluştur, telefon 05550000003.', {
       intent: 'mutate_customer_add',
       newCustomer: { ad: 'Ayşe', soyad: 'Demir', telefon: '05550000003' },
     });
 
-    const preview = await harness.send('Ayşe Demir adına yeni müşteri oluştur.');
+    const preview = await harness.send('Ayşe Demir adına yeni müşteri oluştur, telefon 05550000003.');
     expect(preview.body.kind).toBe('needs_confirmation');
     expect(Object.keys(harness.rtdb.getRawUserStore(OWNER_UID).customers)).toHaveLength(3);
 

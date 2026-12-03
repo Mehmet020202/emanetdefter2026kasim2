@@ -372,7 +372,7 @@ export function enrichIntentFromUserMessage(
       const phoneDigits = phoneMatch?.[0].replace(/\D/g, '') || '';
       const mentionsPhone = /\b(telefon|numara|cep)\b/.test(folded);
       const isPhoneOnlyReply = /^[+\d\s().-]{10,}$/.test(msg);
-      if (phoneDigits.length >= 10 && phoneDigits.length <= 13 && (mentionsPhone || isPhoneOnlyReply || /^(evet|olur|isterim)\b/.test(folded))) {
+      if (phoneDigits.length >= 10 && phoneDigits.length <= 13 && (mentionsPhone || isPhoneOnlyReply || /^(evet|olur|isterim)\b/.test(folded) || next.intent === 'mutate_customer_add')) {
         next.newCustomer.telefon = phoneDigits;
         next.customerPhonePreference = 'yes';
       } else if (/^(evet|olur|isterim|ekleyelim|ekle)\b/.test(folded)) {
@@ -497,28 +497,36 @@ export function inferDeterministicKatipIntent(userMessage: string): ParsedKatipI
     foldTurkishForSearch(token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '')),
   );
   const customerActions = new Set(['olustur', 'olusturdu', 'olusturuldu', 'olustursun', 'olmustur', 'oldu', 'ekle', 'ekleyelim', 'kaydet']);
+  const customerFieldLabels = new Set(['telefon', 'telefonu', 'numara', 'numarasi', 'cep', 'tel', 'eposta', 'e-posta', 'email', 'mail', 'adres', 'not', 'notu']);
+  const readCustomerNameTokens = (start: number, end: number): string[] => {
+    const result: string[] = [];
+    for (let index = start; index < end; index += 1) {
+      const normalized = normalizedTokens[index];
+      if (customerActions.has(normalized) || customerFieldLabels.has(normalized) || /^\+?\d/.test(rawTokens[index])) break;
+      if (['adina', 'adinda', 'olarak', 'musteri'].includes(normalized)) continue;
+      const raw = rawTokens[index].replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '');
+      if (raw) result.push(raw);
+    }
+    return result;
+  };
   let customerNameTokens: string[] | undefined;
   if (normalizedTokens[0] === 'yeni' && normalizedTokens[1] === 'musteri') {
     let start = 2;
     if (customerActions.has(normalizedTokens[start])) start += 1;
-    customerNameTokens = rawTokens.slice(start).map((token, index) => ({
-      raw: token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, ''),
-      normalized: normalizedTokens[start + index],
-    })).filter((token) => token.raw && !['adina', 'adinda', 'olarak', 'musteri'].includes(token.normalized))
-      .map((token) => token.raw);
-    while (customerNameTokens.length && customerActions.has(foldTurkishForSearch(customerNameTokens[customerNameTokens.length - 1]))) customerNameTokens.pop();
+    customerNameTokens = readCustomerNameTokens(start, rawTokens.length);
   } else if (normalizedTokens[0] === 'musteri' && ['ekle', 'olustur', 'kaydet'].includes(normalizedTokens[1])) {
-    customerNameTokens = rawTokens.slice(2).map((token) => token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '')).filter(Boolean);
+    customerNameTokens = readCustomerNameTokens(2, rawTokens.length);
   } else {
     const markerIndex = normalizedTokens.findIndex((token, index) => token === 'yeni' && normalizedTokens[index + 1] === 'musteri');
     if (markerIndex > 0 && customerActions.has(normalizedTokens[markerIndex + 2])) {
-      customerNameTokens = rawTokens.slice(0, markerIndex)
-        .filter((token) => !['adına', 'adinda', 'müşteri', 'musteri'].includes(foldTurkishForSearch(token.replace(/[^\p{L}\d]+$/gu, ''))))
-        .map((token) => token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, ''))
-        .filter(Boolean);
+      customerNameTokens = readCustomerNameTokens(0, markerIndex);
     }
   }
   if (customerNameTokens) {
+    if (normalizedTokens.some((token) => ['eposta', 'e-posta', 'email', 'mail', 'adres', 'not', 'notu'].includes(token))) {
+      // Let Gemini parse the additional fields instead of dropping them in the fast path.
+      return undefined;
+    }
     const cleaned = customerNameTokens.filter(Boolean);
     return {
       intent: 'mutate_customer_add',

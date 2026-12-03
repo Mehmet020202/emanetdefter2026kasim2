@@ -1091,6 +1091,15 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
     }
   });
 
+  it('keeps a new-customer phone number out of the name and defers richer contact fields to Gemini', () => {
+    const message = 'Yeni müşteri olmuştur Ahmet Sazan, telefon 0532 123 45 67.';
+    const parsed = inferDeterministicKatipIntent(message);
+    expect(parsed?.newCustomer).toMatchObject({ ad: 'Ahmet', soyad: 'Sazan' });
+    expect(enrichIntentFromUserMessage(parsed!, message).newCustomer?.telefon).toBe('05321234567');
+    expect(inferDeterministicKatipIntent('Yeni müşteri Ahmet Sazan, e-posta ahmet@example.com'))
+      .toBeUndefined();
+  });
+
   it('matches reordered catalog names and parses explicit type deletion independently', () => {
     const types = [
       { id: 'quarter', isim: 'Çeyrek Altın', takipSekli: 'adet' as const, sembol: 'Q', renk: '', aciklama: '', createdAt: '', updatedAt: '' },
