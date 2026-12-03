@@ -59,6 +59,11 @@ interface ImageDraftRow {
 interface ImageDraftReview {
   customerName: string;
   customerId: string;
+  createCustomer: boolean;
+  newCustomerName: string;
+  newCustomerPhone: string;
+  newCustomerPhonePreference: 'unset' | 'yes' | 'no';
+  similarCustomerName?: string;
   rows: ImageDraftRow[];
   notes: string[];
 }
@@ -66,6 +71,23 @@ interface ImageDraftReview {
 function foldImageText(value: string): string {
   return value.toLocaleLowerCase('tr-TR').replace(/ı/g, 'i').normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function imageNameDistance(left: string, right: string): number {
+  const a = foldImageText(left);
+  const b = foldImageText(right);
+  if (!a || !b) return 1;
+  const previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    let diagonal = previous[0];
+    previous[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const above = previous[j];
+      previous[j] = Math.min(previous[j] + 1, previous[j - 1] + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
+      diagonal = above;
+    }
+  }
+  return previous[b.length] / Math.max(a.length, b.length);
 }
 
 function imageUnitToTracking(unit: ImageDraftRow['unit']): TakipSekli | undefined {
@@ -204,7 +226,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const toast = useToast();
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { customers, emanetTypes, addEmanet, addEmanetType } = useData();
+  const { customers, emanetTypes, addCustomer, addEmanet, addEmanetType } = useData();
   const ownerUid = user?.uid ?? '';
   const workerEnabled = isWorkerCoordinatorEnabled(clientOptions?.baseUrl);
   const sttSupported = useMemo(() => isSpeechRecognitionSupported(), []);
@@ -226,6 +248,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const [autoSpeak, setAutoSpeak] = useState<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [imageDraft, setImageDraft] = useState<ImageDraftReview | null>(null);
+  const [imageUnitOverrideConfirmed, setImageUnitOverrideConfirmed] = useState(false);
   const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
   const [isSavingImageDraft, setIsSavingImageDraft] = useState(false);
 
@@ -450,6 +473,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
       const exactCustomer = customers.find((customer) =>
         foldImageText(`${customer.ad} ${customer.soyad}`) === requestedCustomer,
       );
+      const similarCustomer = exactCustomer ? undefined : customers.find((customer) =>
+        imageNameDistance(`${customer.ad} ${customer.soyad}`, draft.customerName) <= 0.22,
+      );
       const rows = draft.items.map((item, index) => {
         const expectedUnit = imageUnitToTracking(item.unit);
         const exactType = emanetTypes.find((type) =>
@@ -474,9 +500,15 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
       setImageDraft({
         customerName: draft.customerName,
         customerId: exactCustomer?.id || '',
+        createCustomer: !exactCustomer && !similarCustomer && Boolean(draft.customerName.trim()),
+        newCustomerName: draft.customerName,
+        newCustomerPhone: '',
+        newCustomerPhonePreference: 'unset',
+        similarCustomerName: similarCustomer ? `${similarCustomer.ad} ${similarCustomer.soyad}` : undefined,
         rows,
         notes: draft.notes,
       });
+      setImageUnitOverrideConfirmed(false);
       if (!draft.customerName || rows.length === 0) {
         toast.error('Fotoğraf okunamadı', 'Müşteri adı veya emanet kalemi net seçilemedi. Fotoğrafı döndürüp daha yakından çekin.');
       }
@@ -488,6 +520,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   };
 
   const updateImageRow = (rowId: string, patch: Partial<ImageDraftRow>) => {
+    setImageUnitOverrideConfirmed(false);
     setImageDraft((current) => current ? {
       ...current,
       rows: current.rows.map((row) => row.id === rowId ? { ...row, ...patch } : row),
@@ -496,10 +529,32 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
 
   const handleSaveImageDraft = async () => {
     if (!imageDraft || imageSaveLockRef.current) return;
-    const customer = customers.find((item) => item.id === imageDraft.customerId);
+    let customer = customers.find((item) => item.id === imageDraft.customerId);
+    let newCustomerFields: { ad: string; soyad: string; telefon?: string } | undefined;
+    if (!customer && imageDraft.createCustomer) {
+      const nameParts = imageDraft.newCustomerName.trim().split(/\s+/).filter(Boolean);
+      if (nameParts.length < 2) {
+        toast.error('Müşteri adı eksik', 'Yeni müşteri için ad ve soyadı fotoğraf taslağında tamamlayın.');
+        return;
+      }
+      if (imageDraft.newCustomerPhonePreference === 'unset') {
+        toast.warning('Telefon tercihinizi belirtin', 'Yeni müşteriye telefon numarası eklemek isteyip istemediğinizi seçin.');
+        return;
+      }
+      if (imageDraft.newCustomerPhonePreference === 'yes' && !imageDraft.newCustomerPhone.trim()) {
+        toast.warning('Telefon numarasını yazın', 'Telefon eklemek istediğinizi seçtiniz; devam etmek için numarayı girin veya “Hayır”ı seçin.');
+        return;
+      }
+      const soyad = nameParts.pop()!;
+      newCustomerFields = {
+        ad: nameParts.join(' '),
+        soyad,
+        telefon: imageDraft.newCustomerPhonePreference === 'yes' ? imageDraft.newCustomerPhone.trim() : '',
+      };
+    }
     const selectedRows = imageDraft.rows.filter((row) => row.included);
-    if (!customer) {
-      toast.error('Müşteri seçin', 'Fotoğraftaki müşteriyi müşteri listenizden seçmeden kayıt eklenemez.');
+    if (!customer && !newCustomerFields) {
+      toast.error('Müşteri seçin', 'Kayıtlı müşteriyi seçin veya fotoğraftaki adla yeni müşteri oluşturun.');
       return;
     }
     if (!selectedRows.length) {
@@ -510,11 +565,39 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
       toast.error('Taslağı tamamlayın', 'İşaretli kalemlerin her biri için geçerli miktar ve kayıtlı tür seçin.');
       return;
     }
+    const unitMismatches = selectedRows.flatMap((row) => {
+      const type = emanetTypes.find((item) => item.id === row.typeId);
+      const imageUnit = imageUnitToTracking(row.unit);
+      return type && imageUnit && type.takipSekli !== imageUnit
+        ? [`${row.typeName}: fotoğrafta ${imageUnit}, seçtiğiniz türde ${type.takipSekli}`]
+        : [];
+    });
+    if (unitMismatches.length > 0 && !imageUnitOverrideConfirmed) {
+      setImageUnitOverrideConfirmed(true);
+      toast.warning(
+        'Birimler farklı, tekrar kontrol edin',
+        `${unitMismatches.join('; ')}. Seçtiğiniz türün birimiyle kaydetmek istiyorsanız aşağıdaki onay düğmesine tekrar basın.`,
+      );
+      return;
+    }
     imageSaveLockRef.current = true;
     setIsSavingImageDraft(true);
     let savedCount = 0;
     const createdTypes = new Map<string, EmanetType>();
     try {
+      if (!customer && newCustomerFields) {
+        customer = await addCustomer({
+          ...newCustomerFields,
+          not: 'Fotoğraftan onaylanarak oluşturuldu',
+        });
+        setImageDraft((current) => current ? {
+          ...current,
+          customerId: customer!.id,
+          createCustomer: false,
+          newCustomerPhonePreference: 'no',
+        } : current);
+      }
+      if (!customer) throw new Error('Müşteri oluşturulamadı veya seçili kayıt bulunamadı.');
       for (const row of selectedRows) {
         let type = emanetTypes.find((item) => item.id === row.typeId) ||
           [...createdTypes.values()].find((item) => item.id === row.typeId);
@@ -536,10 +619,6 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           } : current);
         }
         if (!type) throw new Error(`${row.typeName} türü bulunamadı.`);
-        const expectedUnit = imageUnitToTracking(row.unit);
-        if (expectedUnit && type.takipSekli !== expectedUnit) {
-          throw new Error(`${type.isim} türünün takip şekli ${type.takipSekli}; fotoğrafta ${expectedUnit} okunuyor.`);
-        }
         await addEmanet({
           musteriId: customer.id,
           turId: type.id,
@@ -558,6 +637,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         } : current);
       }
       setImageDraft(null);
+      setImageUnitOverrideConfirmed(false);
       toast.success('Fotoğraf aktarıldı', `${customer.ad} ${customer.soyad} için ${savedCount} emanet kaydı deftere eklendi.`);
     } catch (error) {
       toast.error('Aktarım durdu', `${savedCount} kayıt eklendi. ${error instanceof Error ? error.message : 'Kalan kayıtlar taslakta duruyor.'}`);
@@ -868,6 +948,14 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
               'border-[#15803D]/30 bg-[#15803D]/10 text-[#15803D] dark:border-[#4ADE80]/30 dark:text-[#4ADE80]',
           };
 
+  const imageUnitMismatches = imageDraft?.rows.filter((row) => row.included).flatMap((row) => {
+    const type = emanetTypes.find((item) => item.id === row.typeId);
+    const imageUnit = imageUnitToTracking(row.unit);
+    return type && imageUnit && type.takipSekli !== imageUnit
+      ? [`${row.typeName}: fotoğrafta ${imageUnit}, seçilen türde ${type.takipSekli}`]
+      : [];
+  }) || [];
+
   return (
     <div
       className={`flex flex-col rounded-xl border border-[#E5DFD3] bg-[#FFFFFF] dark:border-[#2C2A25] dark:bg-[#181714] ${
@@ -1119,13 +1207,35 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
                 <h3 className="font-semibold text-[#1A1917] dark:text-[#F4F0E8]">Fotoğraftan okunan emanet taslağı</h3>
                 <p className="mt-1 text-xs text-[#6B665D] dark:text-[#A69F93]">Kayıt eklenmeden önce müşteri ve kalemleri kontrol edip düzenleyin.</p>
               </div>
-              <button type="button" onClick={() => setImageDraft(null)} disabled={isSavingImageDraft} aria-label="Fotoğraf taslağını kapat" className="rounded-md p-1 text-[#6B665D] hover:bg-white dark:hover:bg-[#292721]"><X className="h-4 w-4" /></button>
+              <button type="button" onClick={() => { setImageDraft(null); setImageUnitOverrideConfirmed(false); }} disabled={isSavingImageDraft} aria-label="Fotoğraf taslağını kapat" className="rounded-md p-1 text-[#6B665D] hover:bg-white dark:hover:bg-[#292721]"><X className="h-4 w-4" /></button>
             </div>
             <label className="mt-3 block text-xs font-semibold text-[#46433D] dark:text-[#CFC9BD]">Müşteri</label>
-            <select value={imageDraft.customerId} onChange={(event) => setImageDraft((current) => current ? { ...current, customerId: event.target.value } : current)} className="mt-1 min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-3 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]">
-              <option value="">{imageDraft.customerName ? `Eşleşme seçin (okunan: ${imageDraft.customerName})` : 'Müşteri seçin'}</option>
+            <select value={imageDraft.createCustomer ? '__new__' : imageDraft.customerId} onChange={(event) => {
+              setImageUnitOverrideConfirmed(false);
+              setImageDraft((current) => current ? {
+                ...current,
+                customerId: event.target.value === '__new__' ? '' : event.target.value,
+                createCustomer: event.target.value === '__new__',
+                newCustomerPhonePreference: event.target.value === '__new__' ? 'unset' : current.newCustomerPhonePreference,
+              } : current);
+            }} className="mt-1 min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-3 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]">
+              <option value="">{imageDraft.similarCustomerName ? `Benzer müşteri bulundu: ${imageDraft.similarCustomerName}` : 'Müşteri seçin'}</option>
               {customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.ad} {customer.soyad}</option>)}
+              <option value="__new__">{imageDraft.customerName ? `Yeni müşteri oluştur: ${imageDraft.customerName}` : 'Yeni müşteri oluştur'}</option>
             </select>
+            {imageDraft.similarCustomerName && !imageDraft.customerId && !imageDraft.createCustomer && <p className="mt-1 text-xs text-[#8A3B2F] dark:text-[#F2A095]">Fotoğraftaki ada benzeyen kayıt var: {imageDraft.similarCustomerName}. Listeden onu seçin veya yeni müşteri seçeneğini kullanın.</p>}
+            {imageDraft.createCustomer && (
+              <div className="mt-2 rounded-lg border border-[#E5DFD3] bg-white p-3 dark:border-[#34322C] dark:bg-[#141311]">
+                <label className="block text-xs font-semibold text-[#46433D] dark:text-[#CFC9BD]">Fotoğraftan okunan yeni müşteri adı</label>
+                <input type="text" value={imageDraft.newCustomerName} onChange={(event) => setImageDraft((current) => current ? { ...current, newCustomerName: event.target.value } : current)} className="mt-1 min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-3 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]" placeholder="Ad Soyad" />
+                <p className="mt-3 text-xs font-semibold text-[#46433D] dark:text-[#CFC9BD]">Bu müşteriye telefon numarası eklemek ister misiniz?</p>
+                <div className="mt-1 flex gap-2">
+                  <button type="button" onClick={() => setImageDraft((current) => current ? { ...current, newCustomerPhonePreference: 'yes' } : current)} aria-pressed={imageDraft.newCustomerPhonePreference === 'yes'} className={`min-h-9 rounded-lg border px-4 text-xs font-semibold ${imageDraft.newCustomerPhonePreference === 'yes' ? 'border-[#1A1917] bg-[#1A1917] text-white dark:border-[#C9A45C] dark:bg-[#C9A45C] dark:text-[#1A1917]' : 'border-[#D5CEC0] dark:border-[#34322C] dark:text-[#F4F0E8]'}`}>Evet</button>
+                  <button type="button" onClick={() => setImageDraft((current) => current ? { ...current, newCustomerPhonePreference: 'no', newCustomerPhone: '' } : current)} aria-pressed={imageDraft.newCustomerPhonePreference === 'no'} className={`min-h-9 rounded-lg border px-4 text-xs font-semibold ${imageDraft.newCustomerPhonePreference === 'no' ? 'border-[#1A1917] bg-[#1A1917] text-white dark:border-[#C9A45C] dark:bg-[#C9A45C] dark:text-[#1A1917]' : 'border-[#D5CEC0] dark:border-[#34322C] dark:text-[#F4F0E8]'}`}>Hayır</button>
+                </div>
+                {imageDraft.newCustomerPhonePreference === 'yes' && <input type="tel" value={imageDraft.newCustomerPhone} onChange={(event) => setImageDraft((current) => current ? { ...current, newCustomerPhone: event.target.value } : current)} className="mt-2 min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-3 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]" placeholder="Telefon numarası" autoComplete="tel" />}
+              </div>
+            )}
             <div className="mt-3 space-y-2">
               {imageDraft.rows.map((row) => (
                 <div key={row.id} className={`rounded-lg border p-2.5 ${row.included ? 'border-[#E5DFD3] bg-white dark:border-[#34322C] dark:bg-[#141311]' : 'border-[#E5DFD3]/50 bg-[#F3EFE6]/60 opacity-60 dark:border-[#34322C]/50 dark:bg-[#121210]'}`}>
@@ -1148,8 +1258,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
               ))}
             </div>
             {imageDraft.notes.length > 0 && <p className="mt-3 rounded-lg bg-[#FFF7E6] p-2 text-xs text-[#795B20] dark:bg-[#2A2418] dark:text-[#E5C57B]">Kontrol: {imageDraft.notes.join(' · ')}</p>}
+            {imageUnitMismatches.length > 0 && <p className="mt-3 rounded-lg border border-[#B91C1C]/30 bg-[#FEF2F2] p-2 text-xs text-[#8A3B2F] dark:bg-[#2B1816] dark:text-[#F2A095]">Birim farkı: {imageUnitMismatches.join(' · ')}. İsterseniz tür seçimini değiştirin; seçiminizde kalırsanız önce farkı tekrar onaylamanız istenecek.</p>}
             <p className="mt-3 text-xs font-medium text-[#8A3B2F] dark:text-[#F2A095]">Onay, işaretli kalemleri yeni emanet girişi olarak kaydeder. Var olan bakiyeye eklenip eklenmediğini kontrol edin.</p>
-            <button type="button" onClick={() => void handleSaveImageDraft()} disabled={isSavingImageDraft || !imageDraft.rows.some((row) => row.included)} className="mt-3 min-h-11 w-full rounded-lg bg-[#1A1917] px-4 text-sm font-semibold text-white disabled:opacity-50 dark:bg-[#C9A45C] dark:text-[#1A1917]">{isSavingImageDraft ? 'Onaylı kayıtlar ekleniyor…' : 'Onayla ve deftere ekle'}</button>
+            <button type="button" onClick={() => void handleSaveImageDraft()} disabled={isSavingImageDraft || !imageDraft.rows.some((row) => row.included)} className="mt-3 min-h-11 w-full rounded-lg bg-[#1A1917] px-4 text-sm font-semibold text-white disabled:opacity-50 dark:bg-[#C9A45C] dark:text-[#1A1917]">{isSavingImageDraft ? 'Onaylı kayıtlar ekleniyor…' : imageUnitMismatches.length > 0 ? imageUnitOverrideConfirmed ? 'Seçtiğim birimle kaydet' : 'Birim farkını kontrol et' : 'Onayla ve deftere ekle'}</button>
           </section>
         )}
 
