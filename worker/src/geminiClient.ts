@@ -45,7 +45,7 @@ const KATIP_INTENT_RESPONSE_SCHEMA = {
     emanetIslemTipi: { type: 'STRING', enum: ['emanet-birak', 'emanet-al'] },
     borcIslemTipi: { type: 'STRING', enum: ['borc-ver', 'borc-ode'] },
     amount: { type: 'NUMBER' },
-    amountUnit: { type: 'STRING', enum: ['gram', 'kilogram', 'adet', 'TL'] },
+    amountUnit: { type: 'STRING', enum: ['gram', 'kilogram', 'adet', 'TL', 'USD', 'EUR'] },
     note: { type: 'STRING' },
     limit: { type: 'INTEGER' },
     dateFilter: {
@@ -95,7 +95,7 @@ const KATIP_INTENT_RESPONSE_SCHEMA = {
       type: 'OBJECT',
       properties: {
         isim: { type: 'STRING' },
-        takipSekli: { type: 'STRING', enum: ['gram', 'adet', 'TL'] },
+        takipSekli: { type: 'STRING', enum: ['gram', 'adet', 'TL', 'USD', 'EUR'] },
         sembol: { type: 'STRING' },
         renk: { type: 'STRING' },
         aciklama: { type: 'STRING' },
@@ -105,7 +105,7 @@ const KATIP_INTENT_RESPONSE_SCHEMA = {
       type: 'OBJECT',
       properties: {
         isim: { type: 'STRING' },
-        takipSekli: { type: 'STRING', enum: ['gram', 'adet', 'TL'] },
+        takipSekli: { type: 'STRING', enum: ['gram', 'adet', 'TL', 'USD', 'EUR'] },
         sembol: { type: 'STRING' },
         renk: { type: 'STRING' },
         aciklama: { type: 'STRING' },
@@ -257,7 +257,7 @@ function readTypeObject(
   if (requireName && !isim) invalidGeminiResponse();
   return {
     isim,
-    takipSekli: readOptionalEnum<TakipSekli>(value.takipSekli, ['gram', 'adet', 'TL']),
+    takipSekli: readOptionalEnum<TakipSekli>(value.takipSekli, ['gram', 'adet', 'TL', 'USD', 'EUR']),
     sembol: readOptionalString(value.sembol, 32),
     renk: readOptionalString(value.renk, 32),
     aciklama: readOptionalString(value.aciklama, 1000),
@@ -488,7 +488,7 @@ export async function parseKatipIntentWithGemini(
     'Toplam alacağı sorgusu için "query_receivable_total", emaneti bulunan müşteriler için "query_emanet_holders", en son yapılan işlem için "query_latest_transaction", geçen ay/bu ay karşılaştırması için "query_period_comparison" kullan.',
     'Bugün için dateFilter.preset="today", dün için "yesterday", bu hafta için "this_week", geçen hafta için "last_week", son 7 gün için "last_7_days", bu ay için "this_month", geçen ay için "last_month" kullan.',
     'Emanet türlerini listeleme veya tür detayı/birimi sorgulama için intent="query_type_info"; tür bakiyeleri için intent="query_type_balance" kullan.',
-    'Yeni altın/emanet türü oluşturmak için intent="mutate_type_add" ve varsa newType (isim, takipSekli: gram|adet|TL) doldur; takipSekli belirtilmemişse altın türlerinde varsayılan "gram" kullan.',
+    'Yeni emanet türü için gram|adet|TL|USD|EUR takip şekillerini kullan. Doları USD, euroyu EUR olarak eşleştir.',
     'Mevcut altın/emanet türünü düzenleme için intent="mutate_type_update", typeQuery (hedef tür) ve updatedType doldur.',
     'Emanet/altın türü silme için intent="mutate_type_delete" ve varsa typeQuery doldur.',
     'Mevcut bir emanet veya borç işlemini düzenleme/güncelleme (ör. "Ahmet\'in son emanetinin miktarını 30 gram yap", "Mehmet\'in son borç notunu güncelle") için intent="mutate_transaction_update", customerQuery, categoryFilter ("emanet"|"borc"), ve transactionUpdate ({amount, note, typeQuery}) doldur.',
@@ -634,4 +634,88 @@ export async function transcribeKatipAudioWithGemini(
     throw new GeminiClientError('Ses kaydında anlaşılır bir Türkçe komut bulunamadı.', 502);
   }
   return transcript;
+}
+
+export interface ExtractLedgerImageParams {
+  apiKey: string;
+  model?: string;
+  baseUrl?: string;
+  imageBase64: string;
+  mimeType: string;
+  fetchFn?: FetchLike;
+  signal?: AbortSignal;
+}
+
+export interface ExtractedLedgerImage {
+  customerName: string;
+  items: Array<{
+    typeName: string;
+    amount: number;
+    unit: 'gram' | 'adet' | 'TL' | 'dolar' | 'euro' | 'unknown';
+    note: string;
+    sourceText: string;
+    confidence: number;
+  }>;
+  notes: string[];
+}
+
+export async function extractLedgerImageWithGemini(
+  params: ExtractLedgerImageParams,
+): Promise<ExtractedLedgerImage> {
+  if (!params.apiKey.trim()) throw new GeminiClientError('GEMINI_API_KEY sunucu sırrı yapılandırılmamış.', 500);
+  if (!params.imageBase64.trim()) throw new GeminiClientError('Fotoğraf verisi boş olamaz.', 400);
+  const model = resolveGeminiModel(params.model);
+  const baseUrl = (params.baseUrl || DEFAULT_GEMINI_API_BASE_URL).trim().replace(/\/+$/g, '');
+  const response = await (params.fetchFn ?? fetch)(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': params.apiKey.trim() },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [
+        { inlineData: { mimeType: params.mimeType, data: params.imageBase64 } },
+        { text: 'Bu fotoğraf bir müşteri emanet defteri sayfası olabilir. Yalnızca görüntüde açıkça yazan müşteri adını ve ayrı emanet kalemlerini çıkar. El yazısı belirsizse tahmin etme; en olası okumanı ver ama confidence değerini 0-1 arası düşük tut ve notes içine belirsizliği yaz. Başlıkları ürün türü olarak değerlendir; tutarları başlığın altında ilgili satır/sütundan eşleştir. "kaldı" mevcut emanet bakiyesi ise item olarak yaz; hareket türünü tersine çevirme. Birim görüntüde yoksa ürün adından sadece açıkça anlaşılabiliyorsa gram/adet/TL/dolar/euro seç, aksi durumda unknown kullan. Tarihleri not olarak ekle; miktarları, müşteri adını veya para birimini uydurma. Finansal işlem yapma, yalnızca taslak çıkar.' },
+      ] }],
+      generationConfig: {
+        maxOutputTokens: 1024,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT', required: ['customerName', 'items', 'notes'],
+          properties: {
+            customerName: { type: 'STRING' },
+            items: { type: 'ARRAY', items: { type: 'OBJECT', required: ['typeName', 'amount', 'unit', 'note', 'sourceText', 'confidence'], properties: {
+              typeName: { type: 'STRING' }, amount: { type: 'NUMBER' },
+              unit: { type: 'STRING', enum: ['gram', 'adet', 'TL', 'dolar', 'euro', 'unknown'] },
+              note: { type: 'STRING' }, sourceText: { type: 'STRING' }, confidence: { type: 'NUMBER' },
+            } } },
+            notes: { type: 'ARRAY', items: { type: 'STRING' } },
+          },
+        },
+      },
+    }),
+    signal: params.signal,
+  });
+  if (!response.ok) throw new GeminiClientError(geminiFailureMessage(response.status), response.status === 429 ? 429 : 502);
+  let payload: unknown;
+  try { payload = await response.json(); } catch { throw new GeminiClientError('Fotoğraf okuma servisi geçerli yanıt vermedi.', 502); }
+  const raw = extractCandidateText(payload);
+  if (!raw) throw new GeminiClientError('Fotoğrafta okunabilir emanet bilgisi bulunamadı.', 422);
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new GeminiClientError('Fotoğraf okuma sonucu ayrıştırılamadı.', 502); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new GeminiClientError('Fotoğraf okuma sonucu geçersiz.', 502);
+  const source = parsed as Record<string, unknown>;
+  const items = Array.isArray(source.items) ? source.items.slice(0, 50).flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return [];
+    const item = entry as Record<string, unknown>;
+    const amount = Number(item.amount);
+    const unit = ['gram', 'adet', 'TL', 'dolar', 'euro', 'unknown'].includes(String(item.unit))
+      ? item.unit as ExtractedLedgerImage['items'][number]['unit'] : 'unknown';
+    if (!String(item.typeName || '').trim() || !Number.isFinite(amount) || amount <= 0) return [];
+    return [{ typeName: String(item.typeName).slice(0, 100), amount, unit,
+      note: String(item.note || '').slice(0, 200), sourceText: String(item.sourceText || '').slice(0, 200),
+      confidence: Math.max(0, Math.min(1, Number(item.confidence) || 0)) }];
+  }) : [];
+  return {
+    customerName: String(source.customerName || '').slice(0, 120),
+    items,
+    notes: (Array.isArray(source.notes) ? source.notes : []).filter((note): note is string => typeof note === 'string').slice(0, 20).map((note) => note.slice(0, 200)),
+  };
 }

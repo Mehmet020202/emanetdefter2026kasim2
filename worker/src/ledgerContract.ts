@@ -76,7 +76,7 @@ export type LedgerCommand =
       emanetType: {
         id?: string;
         isim: string;
-        takipSekli: 'gram' | 'adet' | 'TL';
+        takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
         sembol: string;
         renk: string;
         aciklama?: string;

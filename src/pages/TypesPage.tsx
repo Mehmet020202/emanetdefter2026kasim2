@@ -8,7 +8,7 @@ import { Modal } from '../components/Modal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import type { EmanetType, TakipSekli } from '../types';
 
-const SYMBOL_PRESETS = ['Au', 'Ag', '₺', '💍', '🪙', '⚖️', '💎', '★'];
+const SYMBOL_PRESETS = ['Au', 'Ag', '₺', '$', '€', '💍', '🪙', '⚖️', '💎', '★'];
 const COLOR_PRESETS = ['#B38B3F', '#8B6924', '#1A1917', '#524E46', '#15803D', '#B91C1C'];
 
 export const TypesPage: React.FC = () => {
@@ -267,18 +267,21 @@ export const TypesPage: React.FC = () => {
               Takip Şekli *
             </label>
             <div className="grid grid-cols-3 gap-2">
-              {(['gram', 'adet', 'TL'] as const).map((unit) => (
+              {(['gram', 'adet', 'TL', 'USD', 'EUR'] as const).map((unit) => (
                 <button
                   key={unit}
                   type="button"
-                  onClick={() => setTakipSekli(unit)}
+                  onClick={() => {
+                    setTakipSekli(unit);
+                    setSembol(unit === 'USD' ? '$' : unit === 'EUR' ? '€' : unit === 'TL' ? '₺' : unit === 'adet' ? '🪙' : 'Au');
+                  }}
                   className={`min-h-11 rounded-lg border text-sm font-semibold transition-colors ${
                     takipSekli === unit
                       ? 'border-[#1A1917] bg-[#1A1917] text-white dark:border-[#C9A45C] dark:bg-[#C9A45C] dark:text-[#1A1917]'
                       : 'border-[#D5CEC0] text-[#524E46] dark:border-[#3A3730] dark:text-[#CFC9BD]'
                   }`}
                 >
-                  {unit === 'gram' ? 'Gram' : unit === 'adet' ? 'Adet' : 'TL'}
+                  {unit === 'gram' ? 'Gram' : unit === 'adet' ? 'Adet' : unit}
                 </button>
               ))}
             </div>

@@ -133,7 +133,7 @@ interface DataContextValue {
   // Type actions
   addEmanetType: (input: {
     isim: string;
-    takipSekli: 'gram' | 'adet' | 'TL';
+    takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
     sembol: string;
     renk: string;
     aciklama?: string;
@@ -142,7 +142,7 @@ interface DataContextValue {
     typeId: string,
     input: {
       isim: string;
-      takipSekli: 'gram' | 'adet' | 'TL';
+      takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
       sembol: string;
       renk: string;
       aciklama?: string;
@@ -622,7 +622,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const addEmanetType = useCallback(
     async (input: {
       isim: string;
-      takipSekli: 'gram' | 'adet' | 'TL';
+      takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
       sembol: string;
       renk: string;
       aciklama?: string;
@@ -674,7 +674,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
       typeId: string,
       input: {
         isim: string;
-        takipSekli: 'gram' | 'adet' | 'TL';
+        takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
         sembol: string;
         renk: string;
         aciklama?: string;

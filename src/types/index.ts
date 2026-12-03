@@ -1,4 +1,4 @@
-export type TakipSekli = 'gram' | 'adet' | 'TL';
+export type TakipSekli = 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
 
 export type EmanetIslemTipi = 'emanet-birak' | 'emanet-al';
 export type BorcIslemTipi = 'borc-ver' | 'borc-ode';

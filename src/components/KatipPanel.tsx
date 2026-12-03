@@ -11,10 +11,13 @@ import {
   Volume2,
   VolumeX,
   X,
+  ImagePlus,
+  Trash2,
 } from 'lucide-react';
 import { formatDate, formatMiktarWithBirim, formatNetBakiye } from '../lib/calculations';
 import {
   cancelKatipAction,
+  analyzeKatipLedgerImage,
   confirmKatipAction,
   createKatipConversationId,
   createKatipMessageId,
@@ -36,7 +39,41 @@ import {
   type VoiceRecognitionSession,
 } from '../lib/katipSpeech';
 import { useAuth } from '../contexts/AuthContext';
+import { useData } from '../contexts/DataContext';
 import { useToast } from '../contexts/ToastContext';
+import type { Customer, EmanetType, TakipSekli } from '../types';
+
+interface ImageDraftRow {
+  id: string;
+  typeName: string;
+  amount: number;
+  unit: 'gram' | 'adet' | 'TL' | 'dolar' | 'euro' | 'unknown';
+  note: string;
+  sourceText: string;
+  confidence: number;
+  typeId: string;
+  possibleTypeMatch?: string;
+  included: boolean;
+}
+
+interface ImageDraftReview {
+  customerName: string;
+  customerId: string;
+  rows: ImageDraftRow[];
+  notes: string[];
+}
+
+function foldImageText(value: string): string {
+  return value.toLocaleLowerCase('tr-TR').replace(/ı/g, 'i').normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function imageUnitToTracking(unit: ImageDraftRow['unit']): TakipSekli | undefined {
+  if (unit === 'dolar') return 'USD';
+  if (unit === 'euro') return 'EUR';
+  if (unit === 'gram' || unit === 'adet' || unit === 'TL') return unit;
+  return undefined;
+}
 
 export interface KatipChatEntry {
   id: string;
@@ -167,6 +204,7 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const toast = useToast();
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { customers, emanetTypes, addEmanet, addEmanetType } = useData();
   const ownerUid = user?.uid ?? '';
   const workerEnabled = isWorkerCoordinatorEnabled(clientOptions?.baseUrl);
   const sttSupported = useMemo(() => isSpeechRecognitionSupported(), []);
@@ -187,6 +225,9 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [autoSpeak, setAutoSpeak] = useState<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [imageDraft, setImageDraft] = useState<ImageDraftReview | null>(null);
+  const [isAnalyzingImage, setIsAnalyzingImage] = useState(false);
+  const [isSavingImageDraft, setIsSavingImageDraft] = useState(false);
 
   const voiceSessionRef = useRef<VoiceRecognitionSession | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -194,6 +235,8 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
   const mediaChunksRef = useRef<Blob[]>([]);
   const mediaTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const imageSaveLockRef = useRef(false);
   const sendLockRef = useRef(false);
   const resetLockRef = useRef(false);
   const resetOperationRef = useRef(0);
@@ -389,6 +432,140 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
     },
     [clientOptions, autoSpeak, ttsSupported, toast, navigate],
   );
+
+  const handleImageSelected = async (file?: File) => {
+    if (!file) return;
+    if (!workerEnabled) {
+      toast.error('Fotoğraf okunamadı', 'Önce KÂTİP Worker bağlantısı kurulmalı.');
+      return;
+    }
+    setIsAnalyzingImage(true);
+    setVoiceError(null);
+    try {
+      const draft = await analyzeKatipLedgerImage(file, {
+        ...clientOptions,
+        conversationId: sessionRef.current.conversationId,
+      });
+      const requestedCustomer = foldImageText(draft.customerName);
+      const exactCustomer = customers.find((customer) =>
+        foldImageText(`${customer.ad} ${customer.soyad}`) === requestedCustomer,
+      );
+      const rows = draft.items.map((item, index) => {
+        const expectedUnit = imageUnitToTracking(item.unit);
+        const exactType = emanetTypes.find((type) =>
+          foldImageText(type.isim) === foldImageText(item.typeName) &&
+          (!expectedUnit || type.takipSekli === expectedUnit),
+        );
+        const wantedTokens = new Set(foldImageText(item.typeName).split(' ').filter(Boolean));
+        const possibleType = exactType ? undefined : emanetTypes.find((type) => {
+          if (expectedUnit && type.takipSekli !== expectedUnit) return false;
+          const existingTokens = new Set(foldImageText(type.isim).split(' ').filter(Boolean));
+          const overlap = [...wantedTokens].filter((token) => existingTokens.has(token)).length;
+          return overlap > 0 && overlap / Math.max(1, Math.min(wantedTokens.size, existingTokens.size)) >= 0.5;
+        });
+        return {
+          ...item,
+          id: `img_${Date.now().toString(36)}_${index}`,
+          typeId: exactType?.id || (!possibleType && expectedUnit ? '__create__' : ''),
+          possibleTypeMatch: possibleType?.isim,
+          included: true,
+        };
+      });
+      setImageDraft({
+        customerName: draft.customerName,
+        customerId: exactCustomer?.id || '',
+        rows,
+        notes: draft.notes,
+      });
+      if (!draft.customerName || rows.length === 0) {
+        toast.error('Fotoğraf okunamadı', 'Müşteri adı veya emanet kalemi net seçilemedi. Fotoğrafı döndürüp daha yakından çekin.');
+      }
+    } catch (error) {
+      toast.error('Fotoğraf okunamadı', error instanceof Error ? error.message : 'Lütfen daha net bir fotoğraf deneyin.');
+    } finally {
+      setIsAnalyzingImage(false);
+    }
+  };
+
+  const updateImageRow = (rowId: string, patch: Partial<ImageDraftRow>) => {
+    setImageDraft((current) => current ? {
+      ...current,
+      rows: current.rows.map((row) => row.id === rowId ? { ...row, ...patch } : row),
+    } : current);
+  };
+
+  const handleSaveImageDraft = async () => {
+    if (!imageDraft || imageSaveLockRef.current) return;
+    const customer = customers.find((item) => item.id === imageDraft.customerId);
+    const selectedRows = imageDraft.rows.filter((row) => row.included);
+    if (!customer) {
+      toast.error('Müşteri seçin', 'Fotoğraftaki müşteriyi müşteri listenizden seçmeden kayıt eklenemez.');
+      return;
+    }
+    if (!selectedRows.length) {
+      toast.error('Kalem seçin', 'Deftere eklenecek en az bir emanet kalemini işaretleyin.');
+      return;
+    }
+    if (selectedRows.some((row) => !Number.isFinite(row.amount) || row.amount <= 0 || !row.typeId)) {
+      toast.error('Taslağı tamamlayın', 'İşaretli kalemlerin her biri için geçerli miktar ve kayıtlı tür seçin.');
+      return;
+    }
+    imageSaveLockRef.current = true;
+    setIsSavingImageDraft(true);
+    let savedCount = 0;
+    const createdTypes = new Map<string, EmanetType>();
+    try {
+      for (const row of selectedRows) {
+        let type = emanetTypes.find((item) => item.id === row.typeId) ||
+          [...createdTypes.values()].find((item) => item.id === row.typeId);
+        if (!type && row.typeId === '__create__') {
+          const tracking = imageUnitToTracking(row.unit);
+          if (!tracking) throw new Error(`${row.typeName} için gram/adet/TL/dolar/euro birimi net değil; kayıt türünü seçin.`);
+          const existing = [...emanetTypes, ...createdTypes.values()].find((item) => foldImageText(item.isim) === foldImageText(row.typeName));
+          type = existing || await addEmanetType({
+            isim: row.typeName,
+            takipSekli: tracking,
+            sembol: tracking === 'USD' ? '$' : tracking === 'EUR' ? '€' : tracking === 'TL' ? '₺' : tracking === 'adet' ? '🪙' : 'Au',
+            renk: '#B38B3F',
+            aciklama: 'Fotoğraftan onaylanarak eklenen emanet türü',
+          });
+          createdTypes.set(foldImageText(row.typeName), type);
+          setImageDraft((current) => current ? {
+            ...current,
+            rows: current.rows.map((item) => item.id === row.id ? { ...item, typeId: type!.id } : item),
+          } : current);
+        }
+        if (!type) throw new Error(`${row.typeName} türü bulunamadı.`);
+        const expectedUnit = imageUnitToTracking(row.unit);
+        if (expectedUnit && type.takipSekli !== expectedUnit) {
+          throw new Error(`${type.isim} türünün takip şekli ${type.takipSekli}; fotoğrafta ${expectedUnit} okunuyor.`);
+        }
+        await addEmanet({
+          musteriId: customer.id,
+          turId: type.id,
+          islemTipi: 'emanet-birak',
+          miktar: Number(row.amount),
+          aciklama: [
+            'Fotoğraftan onaylı aktarım',
+            row.sourceText ? `Okunan bölüm: ${row.sourceText}` : '',
+            row.note,
+          ].filter(Boolean).join(' · '),
+        });
+        savedCount += 1;
+        setImageDraft((current) => current ? {
+          ...current,
+          rows: current.rows.map((item) => item.id === row.id ? { ...item, included: false } : item),
+        } : current);
+      }
+      setImageDraft(null);
+      toast.success('Fotoğraf aktarıldı', `${customer.ad} ${customer.soyad} için ${savedCount} emanet kaydı deftere eklendi.`);
+    } catch (error) {
+      toast.error('Aktarım durdu', `${savedCount} kayıt eklendi. ${error instanceof Error ? error.message : 'Kalan kayıtlar taslakta duruyor.'}`);
+    } finally {
+      imageSaveLockRef.current = false;
+      setIsSavingImageDraft(false);
+    }
+  };
 
   const startMediaRecording = async () => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
@@ -669,6 +846,10 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         className:
           'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]',
       }
+    : isAnalyzingImage
+      ? { label: 'Fotoğraf okunuyor', className: 'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]' }
+      : isSavingImageDraft
+        ? { label: 'Kayıtlar ekleniyor', className: 'border-[#B38B3F]/40 bg-[#FAF5E9] text-[#8B6924] dark:border-[#C9A45C]/30 dark:bg-[#2A2418] dark:text-[#E5C57B]' }
     : isListening
       ? {
           label: 'Ses Dinleniyor',
@@ -931,6 +1112,47 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
           </div>
         )}
 
+        {imageDraft && (
+          <section className="rounded-xl border border-[#B38B3F]/40 bg-[#FAF8F4] p-3 sm:p-4 dark:border-[#C9A45C]/30 dark:bg-[#1E1D1A]">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="font-semibold text-[#1A1917] dark:text-[#F4F0E8]">Fotoğraftan okunan emanet taslağı</h3>
+                <p className="mt-1 text-xs text-[#6B665D] dark:text-[#A69F93]">Kayıt eklenmeden önce müşteri ve kalemleri kontrol edip düzenleyin.</p>
+              </div>
+              <button type="button" onClick={() => setImageDraft(null)} disabled={isSavingImageDraft} aria-label="Fotoğraf taslağını kapat" className="rounded-md p-1 text-[#6B665D] hover:bg-white dark:hover:bg-[#292721]"><X className="h-4 w-4" /></button>
+            </div>
+            <label className="mt-3 block text-xs font-semibold text-[#46433D] dark:text-[#CFC9BD]">Müşteri</label>
+            <select value={imageDraft.customerId} onChange={(event) => setImageDraft((current) => current ? { ...current, customerId: event.target.value } : current)} className="mt-1 min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-3 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]">
+              <option value="">{imageDraft.customerName ? `Eşleşme seçin (okunan: ${imageDraft.customerName})` : 'Müşteri seçin'}</option>
+              {customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.ad} {customer.soyad}</option>)}
+            </select>
+            <div className="mt-3 space-y-2">
+              {imageDraft.rows.map((row) => (
+                <div key={row.id} className={`rounded-lg border p-2.5 ${row.included ? 'border-[#E5DFD3] bg-white dark:border-[#34322C] dark:bg-[#141311]' : 'border-[#E5DFD3]/50 bg-[#F3EFE6]/60 opacity-60 dark:border-[#34322C]/50 dark:bg-[#121210]'}`}>
+                  <div className="flex items-center gap-2">
+                    <input type="checkbox" checked={row.included} disabled={isSavingImageDraft} onChange={(event) => updateImageRow(row.id, { included: event.target.checked })} aria-label={`${row.typeName} kalemini aktar`} />
+                    <span className="min-w-0 flex-1 text-xs text-[#6B665D] dark:text-[#A69F93]">{row.sourceText || row.typeName}{row.confidence < 0.75 ? ' · Okuma belirsiz, kontrol edin' : ''}</span>
+                    <button type="button" disabled={isSavingImageDraft} onClick={() => setImageDraft((current) => current ? { ...current, rows: current.rows.filter((item) => item.id !== row.id) } : current)} aria-label="Kalemi kaldır" className="rounded p-1 text-[#6B665D] hover:text-[#B91C1C]"><Trash2 className="h-3.5 w-3.5" /></button>
+                  </div>
+                  <div className="mt-2 grid grid-cols-[minmax(0,1fr)_7rem] gap-2">
+                    <select value={row.typeId} disabled={isSavingImageDraft} onChange={(event) => updateImageRow(row.id, { typeId: event.target.value })} aria-label="Emanet türü" className="min-h-10 min-w-0 rounded-lg border border-[#D5CEC0] bg-white px-2 text-xs dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]">
+                      <option value="">Tür seçin</option>
+                      {emanetTypes.map((type) => <option key={type.id} value={type.id}>{type.isim} · {type.takipSekli}</option>)}
+                      {imageUnitToTracking(row.unit) && <option value="__create__">Yeni tür oluştur: {row.typeName} ({imageUnitToTracking(row.unit)})</option>}
+                    </select>
+                    <input type="number" min="0.000001" step="any" value={row.amount} disabled={isSavingImageDraft} onChange={(event) => updateImageRow(row.id, { amount: Number(event.target.value) })} aria-label="Miktar" className="min-h-10 w-full rounded-lg border border-[#D5CEC0] bg-white px-2 text-sm dark:border-[#34322C] dark:bg-[#121210] dark:text-[#F4F0E8]" />
+                  </div>
+                  {row.possibleTypeMatch && emanetTypes.find((type) => type.isim === row.possibleTypeMatch)?.id !== row.typeId && <p className="mt-1 text-[11px] text-[#8A3B2F] dark:text-[#F2A095]">Benzer kayıtlı tür var: {row.possibleTypeMatch}. Yeni tür oluşturmadan önce listeden seçin.</p>}
+                  {row.note && <p className="mt-1 text-[11px] text-[#6B665D] dark:text-[#A69F93]">Not: {row.note}</p>}
+                </div>
+              ))}
+            </div>
+            {imageDraft.notes.length > 0 && <p className="mt-3 rounded-lg bg-[#FFF7E6] p-2 text-xs text-[#795B20] dark:bg-[#2A2418] dark:text-[#E5C57B]">Kontrol: {imageDraft.notes.join(' · ')}</p>}
+            <p className="mt-3 text-xs font-medium text-[#8A3B2F] dark:text-[#F2A095]">Onay, işaretli kalemleri yeni emanet girişi olarak kaydeder. Var olan bakiyeye eklenip eklenmediğini kontrol edin.</p>
+            <button type="button" onClick={() => void handleSaveImageDraft()} disabled={isSavingImageDraft || !imageDraft.rows.some((row) => row.included)} className="mt-3 min-h-11 w-full rounded-lg bg-[#1A1917] px-4 text-sm font-semibold text-white disabled:opacity-50 dark:bg-[#C9A45C] dark:text-[#1A1917]">{isSavingImageDraft ? 'Onaylı kayıtlar ekleniyor…' : 'Onayla ve deftere ekle'}</button>
+          </section>
+        )}
+
         <div ref={threadEndRef} />
       </div>
 
@@ -956,6 +1178,10 @@ export const KatipPanel: React.FC<KatipPanelProps> = ({ compact = false, clientO
         className="border-t border-[#EFEAE0] p-3 sm:p-4 dark:border-[#2B2924]"
       >
         <div className="flex items-end gap-2">
+          <input ref={imageInputRef} type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" className="hidden" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void handleImageSelected(file); }} />
+          <button type="button" onClick={() => imageInputRef.current?.click()} disabled={isAnalyzingImage || isSavingImageDraft || !workerEnabled} aria-label="Emanet defteri fotoğrafı yükle" title="Emanet defteri fotoğrafı oku" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[#D5CEC0] bg-[#FAF8F4] text-[#1A1917] disabled:opacity-50 dark:border-[#34322C] dark:bg-[#23221E] dark:text-[#F4F0E8]">
+            {isAnalyzingImage ? <span className="text-xs">…</span> : <ImagePlus className="h-4 w-4" />}
+          </button>
           <button
             type="button"
             onClick={handleToggleMicrophone}

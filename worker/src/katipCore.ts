@@ -330,20 +330,26 @@ export function normalizeAmountForTrackingUnit(
   }
 
   if (takipSekli === 'gram') {
-    if (amountUnit === 'adet' || amountUnit === 'TL') {
+    if (amountUnit === 'adet' || amountUnit === 'TL' || amountUnit === 'USD' || amountUnit === 'EUR') {
       return { error: 'Gram takip edilen bir tür için miktar gram veya kilogram olmalıdır.' };
     }
     return { amount: roundAmount(amountUnit === 'kilogram' ? positive * 1000 : positive) };
   }
 
   if (takipSekli === 'adet') {
-    if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'TL') {
+    if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'TL' || amountUnit === 'USD' || amountUnit === 'EUR') {
       return { error: 'Adet takip edilen bir tür için miktar adet olmalıdır.' };
     }
     return { amount: roundAmount(positive) };
   }
 
-  if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'adet') {
+  if (takipSekli === 'USD' || takipSekli === 'EUR') {
+    if (amountUnit && amountUnit !== takipSekli) {
+      return { error: `${takipSekli} takip edilen bir tür için miktar birimi ${takipSekli} olmalıdır.` };
+    }
+    return { amount: roundAmount(positive) };
+  }
+  if (amountUnit === 'gram' || amountUnit === 'kilogram' || amountUnit === 'adet' || amountUnit === 'USD' || amountUnit === 'EUR') {
     return { error: 'TL takip edilen bir tür için miktar TL olmalıdır.' };
   }
   return { amount: roundAmount(positive) };
@@ -395,7 +401,7 @@ export function enrichIntentFromUserMessage(
         return { amount: base * multiplier, amountUnit: 'TL', magnitude: true };
       }
     }
-    const unitMatch = /(?:^|\s)(\d+(?:[.,]\d+)?)\s*(kilogram|kg|gram|gr|g|adet|ad|tane|tl|lira|₺)(?:lik|lu|li)?\b/i.exec(
+    const unitMatch = /(?:^|\s)(\d+(?:[.,]\d+)?)\s*(kilogram|kg|gram|gr|g|adet|ad|tane|dolar|usd|euro|eur|tl|lira|₺)(?:lik|lu|li)?\b/i.exec(
       msg,
     );
     if (unitMatch) {
@@ -407,7 +413,11 @@ export function enrichIntentFromUserMessage(
             ? 'kilogram'
             : unit === 'adet' || unit === 'ad' || unit === 'tane'
               ? 'adet'
-              : unit === 'tl' || unit === 'lira' || unit === '₺'
+              : unit === 'usd' || unit === 'dolar'
+                ? 'USD'
+                : unit === 'eur' || unit === 'euro'
+                  ? 'EUR'
+                  : unit === 'tl' || unit === 'lira' || unit === '₺'
                 ? 'TL'
                 : 'gram';
         return { amount: val, amountUnit };
@@ -2699,7 +2709,7 @@ export function evaluateKatipIntent(params: {
     const takipSekli = normalizeTakipSekli(intent.newType?.takipSekli || 'gram');
     const sembol =
       (intent.newType?.sembol || '').trim() ||
-      (takipSekli === 'TL' ? '₺' : takipSekli === 'adet' ? '🪙' : 'Au');
+      (takipSekli === 'TL' ? '₺' : takipSekli === 'USD' ? '$' : takipSekli === 'EUR' ? '€' : takipSekli === 'adet' ? '🪙' : 'Au');
     const renk = (intent.newType?.renk || '').trim() || '#B38B3F';
     const nowIso = now.toISOString();
     const recordId = `katip_${actionId}`;

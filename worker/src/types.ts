@@ -112,7 +112,7 @@ export interface ParsedKatipIntent {
   emanetIslemTipi?: EmanetIslemTipi;
   borcIslemTipi?: BorcIslemTipi;
   amount?: number;
-  amountUnit?: 'gram' | 'kilogram' | 'adet' | 'TL';
+  amountUnit?: 'gram' | 'kilogram' | 'adet' | 'TL' | 'USD' | 'EUR';
   note?: string;
   dateFilter?: KatipDateFilter;
   limit?: number;

@@ -4,7 +4,7 @@ export function roundAmount(value: number): number;
 export function toSafeNumber(value: unknown): number | null;
 export function toPositiveAmount(value: unknown): number | null;
 export function normalizeTakipSekli(takipSekli: unknown): TakipSekli;
-export function getShortBirim(takipSekli: unknown): 'gr' | 'adet' | 'TL';
+export function getShortBirim(takipSekli: unknown): 'gr' | 'adet' | 'TL' | 'USD' | 'EUR';
 export function parseSafeDate(value: unknown): Date | null;
 export function formatNumber(number: unknown, decimals?: number): string;
 export function formatDate(date: unknown): string;

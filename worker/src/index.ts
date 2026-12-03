@@ -1,7 +1,7 @@
 import { KatipCoordinatorDO, type WorkerEnv } from './durableObject';
 import { getSafeKatipErrorMessage } from './errors';
 import { AuthVerificationError, resolveVerifiedUid } from './firebaseAuth';
-import { resolveGeminiModel, transcribeKatipAudioWithGemini } from './geminiClient';
+import { extractLedgerImageWithGemini, resolveGeminiModel, transcribeKatipAudioWithGemini } from './geminiClient';
 import { DEFAULT_GOOGLE_JWKS_URL, GoogleJwksVerifier } from './jwksClient';
 import type { LedgerCommand } from './ledgerContract';
 import {
@@ -410,6 +410,25 @@ export default {
           throw new AuthVerificationError('Ses kaydı çok uzun. Lütfen daha kısa bir komut söyleyin.', 400);
         }
         return apiJson({ ok: true, transcript }, 200, corsHeaders);
+      }
+
+      if (url.pathname === '/api/katip/image-draft') {
+        const imageBase64 = typeof body.imageBase64 === 'string' ? body.imageBase64 : '';
+        const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+        if (!imageBase64 || imageBase64.length > 12 * 1024 * 1024) {
+          throw new AuthVerificationError('Fotoğraf boş veya izin verilen boyuttan büyük.', 400);
+        }
+        if (!/^image\/(jpeg|png|webp|heic|heif)$/i.test(mimeType)) {
+          throw new AuthVerificationError('JPG, PNG, WebP veya HEIC biçiminde bir fotoğraf seçin.', 400);
+        }
+        const draft = await extractLedgerImageWithGemini({
+          apiKey: env.GEMINI_API_KEY,
+          model: env.GEMINI_MODEL,
+          baseUrl: env.GEMINI_API_BASE_URL,
+          imageBase64,
+          mimeType,
+        });
+        return apiJson({ ok: true, draft }, 200, corsHeaders);
       }
 
       if (url.pathname === '/api/katip/confirm') {

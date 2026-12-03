@@ -98,7 +98,7 @@ export const InteractiveReportsPage: React.FC = () => {
 
     const gramTypes = emanetTypes.filter((t) => normalizeTakipSekli(t.takipSekli) === 'gram').length;
     const adetTypes = emanetTypes.filter((t) => normalizeTakipSekli(t.takipSekli) === 'adet').length;
-    const tlTypes = emanetTypes.filter((t) => normalizeTakipSekli(t.takipSekli) === 'TL').length;
+    const tlTypes = emanetTypes.filter((t) => ['TL', 'USD', 'EUR'].includes(normalizeTakipSekli(t.takipSekli))).length;
 
     return {
       alacakliCount,
@@ -564,7 +564,7 @@ export const InteractiveReportsPage: React.FC = () => {
                   <dd className="font-mono-num font-bold">{summaryStats.adetTypes}</dd>
                 </div>
                 <div className="flex justify-between">
-                  <dt className="text-[#6B665D] dark:text-[#A69F93]">TL Takipli</dt>
+                  <dt className="text-[#6B665D] dark:text-[#A69F93]">Para Birimi Takipli</dt>
                   <dd className="font-mono-num font-bold">{summaryStats.tlTypes}</dd>
                 </div>
               </dl>

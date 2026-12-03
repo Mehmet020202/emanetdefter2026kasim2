@@ -38,6 +38,8 @@ export function normalizeTakipSekli(takipSekli) {
   if (normalized === 'tl' || normalized === 'try' || normalized === '₺') {
     return 'TL';
   }
+  if (normalized === 'usd' || normalized === 'dolar' || normalized === 'dollar' || normalized === '$') return 'USD';
+  if (normalized === 'eur' || normalized === 'euro' || normalized === '€') return 'EUR';
   if (normalized === 'adet' || normalized === 'ad') {
     return 'adet';
   }
@@ -51,7 +53,7 @@ export function getShortBirim(takipSekli) {
   const norm = normalizeTakipSekli(takipSekli);
   if (norm === 'gram') return 'gr';
   if (norm === 'adet') return 'adet';
-  return 'TL';
+  return norm;
 }
 
 export function parseSafeDate(value) {

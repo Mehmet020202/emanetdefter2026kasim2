@@ -78,7 +78,7 @@ export type LedgerCommand =
       emanetType: {
         id?: string;
         isim: string;
-        takipSekli: 'gram' | 'adet' | 'TL';
+        takipSekli: 'gram' | 'adet' | 'TL' | 'USD' | 'EUR';
         sembol: string;
         renk: string;
         aciklama?: string;
@@ -202,6 +202,19 @@ export interface KatipClientOptions {
   fetchFn?: typeof fetch;
   conversationId?: string;
   clientMessageId?: string;
+}
+
+export interface KatipImageDraft {
+  customerName: string;
+  items: Array<{
+    typeName: string;
+    amount: number;
+    unit: 'gram' | 'adet' | 'TL' | 'dolar' | 'euro' | 'unknown';
+    note: string;
+    sourceText: string;
+    confidence: number;
+  }>;
+  notes: string[];
 }
 
 export class KatipClientError extends Error {
@@ -562,6 +575,33 @@ export async function transcribeKatipAudio(
     throw new KatipClientError(data.message || 'Ses kaydı çözümlenemedi.', 422);
   }
   return data.transcript.trim();
+}
+
+export async function analyzeKatipLedgerImage(
+  image: File,
+  options?: KatipClientOptions,
+): Promise<KatipImageDraft> {
+  if (!image.size || image.size > 9 * 1024 * 1024) {
+    throw new KatipClientError('Fotoğraf boş veya çok büyük. En fazla 9 MB boyutunda fotoğraf seçin.', 400);
+  }
+  if (!['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'].includes(image.type.toLowerCase())) {
+    throw new KatipClientError('JPG, PNG, WebP veya HEIC biçiminde bir fotoğraf seçin.', 400);
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new KatipClientError('Fotoğraf okunamadı.', 400));
+    reader.onload = () => typeof reader.result === 'string'
+      ? resolve(reader.result)
+      : reject(new KatipClientError('Fotoğraf okunamadı.', 400));
+    reader.readAsDataURL(image);
+  });
+  const { data } = await postWorkerJson<{ ok: boolean; draft?: KatipImageDraft; message?: string }>(
+    '/api/katip/image-draft',
+    { imageBase64: dataUrl.slice(dataUrl.indexOf(',') + 1), mimeType: image.type.toLowerCase() },
+    options,
+  );
+  if (!data.ok || !data.draft) throw new KatipClientError(data.message || 'Fotoğraf çözümlenemedi.', 422);
+  return data.draft;
 }
 
 export async function confirmKatipAction(
