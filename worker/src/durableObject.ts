@@ -109,6 +109,19 @@ function isCancellation(value: string): boolean {
   return /^(hayir|vazgec|vazgectim|iptal|iptal et|etme)$/.test(foldControlText(value));
 }
 
+function isCustomerPhoneReply(value: string): boolean {
+  const folded = foldControlText(value);
+  return /^(evet|hayir|yok|olur|istemiyorum|gerek yok|ekleyelim|girmeyelim)$/.test(folded) ||
+    /\b(telefon|numara|cep)\b/.test(folded) ||
+    /^[+\d\s().-]{10,}$/.test(value.trim());
+}
+
+function isWaitingForCustomerPhone(context: KatipConversationContext | null | undefined): boolean {
+  return context?.pendingDraft?.intent === 'mutate_customer_add' &&
+    !(context.pendingDraft.newCustomer?.telefon || '').trim() &&
+    context.pendingDraft.customerPhonePreference !== 'no';
+}
+
 function isReset(value: string): boolean {
   return /^(bastan baslayalim|yeni konusma|temizle|sifirla)$/.test(foldControlText(value));
 }
@@ -343,9 +356,13 @@ export class KatipCoordinatorDO {
         : undefined;
 
       const deterministicIntent = inferDeterministicKatipIntent(params.message);
+      const phoneFollowUp = isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message);
       let rawParsedIntent: ParsedKatipIntent;
       if (deterministicIntent) {
         rawParsedIntent = deterministicIntent;
+      } else if (phoneFollowUp) {
+        // The server-side pending draft supplies the customer. No Gemini round-trip is needed.
+        rawParsedIntent = { intent: 'unknown' };
       } else {
         try {
           rawParsedIntent = await parseKatipIntentWithGemini({
@@ -580,9 +597,10 @@ export class KatipCoordinatorDO {
     }
 
     let response: KatipApiResponse | undefined;
+    const phoneFollowUp = isWaitingForCustomerPhone(previousContext) && isCustomerPhoneReply(params.message);
     if (isReset(params.message)) {
       response = await this.resetConversation(params);
-    } else if (isConfirmation(params.message)) {
+    } else if (isConfirmation(params.message) && !phoneFollowUp) {
       if (previousContext?.pendingActionId) {
         response = await this.decidePendingAction({
           ...params,
@@ -599,7 +617,7 @@ export class KatipCoordinatorDO {
           details: { conversationId: params.conversationId },
         };
       }
-    } else if (isCancellation(params.message)) {
+    } else if (isCancellation(params.message) && !phoneFollowUp) {
       if (previousContext?.pendingActionId) {
         response = await this.decidePendingAction({
           ...params,

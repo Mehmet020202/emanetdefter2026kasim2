@@ -9,6 +9,8 @@ import {
   mergePendingDraftWithIntent,
   resolveTypeMatches,
   inferDeterministicKatipIntent,
+  inferCustomerQueryFromMessage,
+  resolveCustomerMatches,
   resolveDateBounds,
 } from '../katipCore';
 import { MockRtdbAdapter } from '../rtdbRuleSimulator';
@@ -1030,6 +1032,62 @@ describe('KÂTİP Shared Core, Durable Object Queue, WAL Recovery & Security Tes
       expect(preview.pendingAction?.payload.miktar).toBe(400000);
       expect(preview.pendingAction?.payload.turId).toBe('t_tl');
       expect(preview.pendingAction?.payload.islemTipi).toBe('emanet-birak');
+    }
+  });
+
+  it('resolves a single-character customer-name typo and asks when two names are equally close', () => {
+    const snapshot = createSampleSnapshot();
+    snapshot.customers[0].soyad = 'Altuğ';
+    expect(resolveCustomerMatches(snapshot.customers, 'Ahmet Altun').map((customer) => customer.id)).toEqual(['c1']);
+    expect(resolveCustomerMatches(snapshot.customers, 'Amet Altun').map((customer) => customer.id)).toEqual(['c1']);
+    expect(resolveCustomerMatches(snapshot.customers, 'Altun Ahmet').map((customer) => customer.id)).toEqual(['c1']);
+    expect(inferCustomerQueryFromMessage(snapshot.customers, 'Ahmet Altun 99,99 gram 22 ayar bilezik borçlandı'))
+      .toBe('Ahmet Altuğ');
+    const preview = evaluateKatipIntent({
+      intent: { intent: 'query_customer_balance', customerQuery: 'Ahmet Altun' },
+      snapshot, uid: 'u1', source: 'web', actionId: 'fuzzy_customer_query',
+    });
+    expect(preview.kind).toBe('query_result');
+    expect(preview.message).toContain('Ahmet Altuğ');
+
+    const ambiguous = [...snapshot.customers, { ...snapshot.customers[0], id: 'c3', soyad: 'Altug' }];
+    expect(resolveCustomerMatches(ambiguous, 'Ahmet Altun').map((customer) => customer.id).sort())
+      .toEqual(['c1', 'c3']);
+  });
+
+  it('asks whether to add an optional phone number before preparing a new-customer record', () => {
+    const snapshot = createSampleSnapshot();
+    const draft = { intent: 'mutate_customer_add' as const, newCustomer: { ad: 'Ayşe', soyad: 'Deniz' } };
+    const initial = evaluateKatipIntent({
+      intent: draft, snapshot, uid: 'u1', source: 'web', actionId: 'customer_phone_initial',
+      userMessage: 'Yeni müşteri Ayşe Deniz ekle.',
+    });
+    expect(initial.kind).toBe('clarification_needed');
+    expect(initial.message).toContain('telefon numarasını da eklemek ister misiniz');
+
+    const yesDraft = mergePendingDraftWithIntent(draft, { intent: 'unknown' }, 'Evet');
+    const yes = evaluateKatipIntent({
+      intent: yesDraft, snapshot, uid: 'u1', source: 'web', actionId: 'customer_phone_yes', userMessage: 'Evet',
+    });
+    expect(yes.kind).toBe('clarification_needed');
+    expect(yes.message).toContain('telefon numarasını yazın');
+
+    const numberDraft = mergePendingDraftWithIntent(draft, { intent: 'unknown' }, '0532 123 45 67');
+    const withPhone = evaluateKatipIntent({
+      intent: numberDraft, snapshot, uid: 'u1', source: 'web', actionId: 'customer_phone_number', userMessage: '0532 123 45 67',
+    });
+    expect(withPhone.kind).toBe('needs_confirmation');
+    if (withPhone.kind === 'needs_confirmation') {
+      expect(withPhone.pendingAction?.payload.telefon).toBe('05321234567');
+    }
+
+    const noDraft = mergePendingDraftWithIntent(draft, { intent: 'unknown' }, 'Hayır');
+    const withoutPhone = evaluateKatipIntent({
+      intent: noDraft, snapshot, uid: 'u1', source: 'web', actionId: 'customer_phone_no', userMessage: 'Hayır',
+    });
+    expect(withoutPhone.kind).toBe('needs_confirmation');
+    if (withoutPhone.kind === 'needs_confirmation') {
+      expect(withoutPhone.pendingAction?.payload.telefon).toBe('');
     }
   });
 

@@ -466,6 +466,27 @@ describe('KÂTİP conversational runtime', () => {
     );
   });
 
+  it('keeps “hayır” as the optional-phone answer and handles the short flow without Gemini latency', async () => {
+    const harness = await createRuntimeHarness();
+    const initial = await harness.send('Yeni müşteri olmuştur Ahmet Sazan.');
+    expect(initial.body.kind).toBe('clarification_needed');
+    expect(initial.body.message).toContain('telefon numarasını da eklemek ister misiniz');
+    expect(harness.geminiRequests).toHaveLength(0);
+
+    const noPhone = await harness.send('Hayır.');
+    expect(noPhone.body.kind).toBe('needs_confirmation');
+    expect(noPhone.body.summary).toContain('Ahmet Sazan');
+    expect(harness.geminiRequests).toHaveLength(0);
+
+    const saved = await harness.send('Evet.');
+    expect(saved.body.kind).toBe('completed');
+    const created = Object.values(harness.rtdb.getRawUserStore(OWNER_UID).customers)
+      .find((customer) => customer.ad === 'Ahmet' && customer.soyad === 'Sazan');
+    expect(created).toBeDefined();
+    expect(created?.telefon).toBe('');
+    expect(harness.geminiRequests).toHaveLength(0);
+  });
+
   it('prepares and confirms an emanet deposit with kilogram-to-gram normalization', async () => {
     const harness = await createRuntimeHarness();
     harness.setIntent("Ahmet'e 1 kilogram has altın emanet ekle.", {

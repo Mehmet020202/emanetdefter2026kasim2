@@ -474,7 +474,7 @@ export async function parseKatipIntentWithGemini(
     'Örnek 2: "Mehmet\'ten 10 gram has altın emanet iade al." -> {"intent":"mutate_emanet","customerQuery":"Mehmet","typeQuery":"has altın","emanetIslemTipi":"emanet-al","amount":10}',
     'Örnek 3: "Ayşe\'ye 12,5 gr 22 ayar bilezik borç yaz." -> {"intent":"mutate_debt","customerQuery":"Ayşe","typeQuery":"22 ayar bilezik","borcIslemTipi":"borc-ver","amount":12.5}',
     'Örnek 4: "Merhaba, neler yapabilirsin?" -> {"intent":"chat_response","assistantReply":"Merhaba! Ben KÂTİP. Müşteri ekleyip güncelleyebilir, emanet ve borç kayıtları oluşturup düzenleyebilir, bakiye ve ekstre raporları hazırlayabilir, en çok borcu/emaneti olanları analiz edebilirim. Nasıl yardımcı olayım?"}',
-    'Yeni müşteri ekleme için intent="mutate_customer_add" ve varsa newCustomer (ad ve soyad ayrı) doldur.',
+    'Yeni müşteri ekleme için intent="mutate_customer_add" ve varsa newCustomer (ad ve soyad ayrı) doldur. Telefon numarası belirtilmemişse boş bırak; sunucu kullanıcıya eklemek isteyip istemediğini sorar. Telefon için evet/hayır yanıtını ve sonradan verilen numarayı önceki yeni müşteri taslağına uygula; numara eklemek isteğe bağlıdır.',
     'Müşteri bilgisi güncelleme (telefon, e-posta, adres, not, ad/soyad) için intent="mutate_customer_update", customerQuery ve updatedCustomer doldur.',
     'Müşteri silme için intent="mutate_customer_delete" ve varsa customerQuery doldur.',
     'Müşteri bilgilerini/iletişim detaylarını görüntüleme için intent="query_customer_details" ve customerQuery doldur.',

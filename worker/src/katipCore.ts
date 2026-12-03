@@ -49,6 +49,49 @@ export function foldTurkishForSearch(value: string): string {
     .replace(/ç/g, 'c');
 }
 
+function fuzzyNameTokenMatches(left: string, right: string): boolean {
+  if (left === right) return true;
+  const shorter = Math.min(left.length, right.length);
+  if (shorter < 4) return false;
+  const limit = Math.max(1, Math.min(2, Math.floor(shorter / 6)));
+  if (Math.abs(left.length - right.length) > limit) return false;
+
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    let rowMinimum = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      current[j] = Math.min(
+        current[j - 1] + 1,
+        previous[j] + 1,
+        previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1),
+      );
+      rowMinimum = Math.min(rowMinimum, current[j]);
+    }
+    if (rowMinimum > limit) return false;
+    previous = current;
+  }
+  return previous[right.length] <= limit;
+}
+
+function fuzzyCustomerNameMatches(name: string, query: string): boolean {
+  const nameTokens = foldTurkishForSearch(name).split(/\s+/).filter(Boolean);
+  const queryTokens = foldTurkishForSearch(query).split(/\s+/).filter(Boolean);
+  if (!nameTokens.length || !queryTokens.length || queryTokens.length > nameTokens.length) return false;
+
+  const assign = (queryIndex: number, used: Set<number>): boolean => {
+    if (queryIndex === queryTokens.length) return true;
+    for (let i = 0; i < nameTokens.length; i += 1) {
+      if (used.has(i) || !fuzzyNameTokenMatches(queryTokens[queryIndex], nameTokens[i])) continue;
+      used.add(i);
+      if (assign(queryIndex + 1, used)) return true;
+      used.delete(i);
+    }
+    return false;
+  };
+  return assign(0, new Set());
+}
+
 export function resolveCustomerMatches(customers: Customer[], query: string): Customer[] {
   const cleanQuery = query.trim();
   if (!cleanQuery) return [];
@@ -85,10 +128,17 @@ export function resolveCustomerMatches(customers: Customer[], query: string): Cu
     if (suffixMatches.length > 0) return suffixMatches;
   }
 
-  return customers.filter((c) => {
+  const substringMatches = customers.filter((c) => {
     const full = foldTurkishForSearch(`${c.ad || ''} ${c.soyad || ''}`);
     return full.includes(foldedQuery);
   });
+  if (substringMatches.length > 0) return substringMatches;
+
+  // Accept one speech/typing error in a full customer name. Returning every
+  // equally close match lets the caller ask when the result is ambiguous.
+  return customers.filter((customer) =>
+    fuzzyCustomerNameMatches(`${customer.ad || ''} ${customer.soyad || ''}`, cleanQuery),
+  );
 }
 
 const CUSTOMER_CONTEXT_INTENTS: ReadonlySet<ParsedKatipIntent['intent']> = new Set([
@@ -228,7 +278,27 @@ export function inferCustomerQueryFromMessage(
     if (matched) matchedIds.add(customer.id);
   }
 
-  if (matchedIds.size !== 1) return undefined;
+  if (matchedIds.size !== 1) {
+    const messageTokens = foldedMessage.split(/[^a-z0-9]+/).filter(Boolean);
+    const fuzzyIds = new Set<string>();
+    for (const { customer } of candidates) {
+      const fullName = `${customer.ad || ''} ${customer.soyad || ''}`.trim();
+      const nameTokenCount = foldTurkishForSearch(fullName).split(/\s+/).filter(Boolean).length;
+      for (let start = 0; start < messageTokens.length; start += 1) {
+        let matched = false;
+        for (let length = 1; length <= nameTokenCount && start + length <= messageTokens.length; length += 1) {
+          if (fuzzyCustomerNameMatches(fullName, messageTokens.slice(start, start + length).join(' '))) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) { fuzzyIds.add(customer.id); break; }
+      }
+    }
+    if (fuzzyIds.size !== 1) return undefined;
+    const fuzzyCustomer = customers.find((item) => item.id === Array.from(fuzzyIds)[0]);
+    return fuzzyCustomer ? `${fuzzyCustomer.ad} ${fuzzyCustomer.soyad}`.trim() : undefined;
+  }
   const customer = customers.find((item) => item.id === Array.from(matchedIds)[0]);
   return customer ? `${customer.ad} ${customer.soyad}`.trim() : undefined;
 }
@@ -292,6 +362,24 @@ export function enrichIntentFromUserMessage(
 
   const next: ParsedKatipIntent = { ...intent };
   const folded = foldTurkishForSearch(msg);
+
+  if (next.intent === 'mutate_customer_add' && next.newCustomer) {
+    next.newCustomer = { ...next.newCustomer };
+    if (/^(hayir|yok|istemiyorum|gerek yok|numara yok|telefon yok|olmasin|eklemeyelim|girmeyelim)$/.test(folded) || /\b(?:telefon|numara).{0,24}\b(?:yok|istemiyorum|istemiyoruz|gerek yok|olmasin|eklemeyelim|girmeyelim)\b/.test(folded)) {
+      next.customerPhonePreference = 'no';
+    } else {
+      const phoneMatch = /\+?\d[\d\s().-]{8,}\d/.exec(msg);
+      const phoneDigits = phoneMatch?.[0].replace(/\D/g, '') || '';
+      const mentionsPhone = /\b(telefon|numara|cep)\b/.test(folded);
+      const isPhoneOnlyReply = /^[+\d\s().-]{10,}$/.test(msg);
+      if (phoneDigits.length >= 10 && phoneDigits.length <= 13 && (mentionsPhone || isPhoneOnlyReply || /^(evet|olur|isterim)\b/.test(folded))) {
+        next.newCustomer.telefon = phoneDigits;
+        next.customerPhonePreference = 'yes';
+      } else if (/^(evet|olur|isterim|ekleyelim|ekle)\b/.test(folded)) {
+        next.customerPhonePreference = 'yes';
+      }
+    }
+  }
 
   const extractAmount = (): { amount: number; amountUnit?: ParsedKatipIntent['amountUnit']; magnitude?: boolean } | undefined => {
     const scaledCurrency = /\b(\d+(?:[.,]\d+)?)\s*(bin|milyon)\s*(tl|lira(?:si)?|turk lirasi|₺)\b/i.exec(folded);
@@ -404,6 +492,42 @@ export function inferDeterministicKatipIntent(userMessage: string): ParsedKatipI
     .trim();
   if (!folded) return undefined;
 
+  const rawTokens = userMessage.trim().split(/\s+/);
+  const normalizedTokens = rawTokens.map((token) =>
+    foldTurkishForSearch(token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '')),
+  );
+  const customerActions = new Set(['olustur', 'olusturdu', 'olusturuldu', 'olustursun', 'olmustur', 'oldu', 'ekle', 'ekleyelim', 'kaydet']);
+  let customerNameTokens: string[] | undefined;
+  if (normalizedTokens[0] === 'yeni' && normalizedTokens[1] === 'musteri') {
+    let start = 2;
+    if (customerActions.has(normalizedTokens[start])) start += 1;
+    customerNameTokens = rawTokens.slice(start).map((token, index) => ({
+      raw: token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, ''),
+      normalized: normalizedTokens[start + index],
+    })).filter((token) => token.raw && !['adina', 'adinda', 'olarak', 'musteri'].includes(token.normalized))
+      .map((token) => token.raw);
+    while (customerNameTokens.length && customerActions.has(foldTurkishForSearch(customerNameTokens[customerNameTokens.length - 1]))) customerNameTokens.pop();
+  } else if (normalizedTokens[0] === 'musteri' && ['ekle', 'olustur', 'kaydet'].includes(normalizedTokens[1])) {
+    customerNameTokens = rawTokens.slice(2).map((token) => token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '')).filter(Boolean);
+  } else {
+    const markerIndex = normalizedTokens.findIndex((token, index) => token === 'yeni' && normalizedTokens[index + 1] === 'musteri');
+    if (markerIndex > 0 && customerActions.has(normalizedTokens[markerIndex + 2])) {
+      customerNameTokens = rawTokens.slice(0, markerIndex)
+        .filter((token) => !['adına', 'adinda', 'müşteri', 'musteri'].includes(foldTurkishForSearch(token.replace(/[^\p{L}\d]+$/gu, ''))))
+        .map((token) => token.replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, ''))
+        .filter(Boolean);
+    }
+  }
+  if (customerNameTokens) {
+    const cleaned = customerNameTokens.filter(Boolean);
+    return {
+      intent: 'mutate_customer_add',
+      newCustomer: cleaned.length >= 2
+        ? { ad: cleaned.slice(0, -1).join(' '), soyad: cleaned[cleaned.length - 1] }
+        : { ad: cleaned[0] || '', soyad: '' },
+    };
+  }
+
   const typeDelete = /^(.*?)\s+(?:urun(?:u|unu| turu| turunu)?|altin turu)\s+sil(?:\s+.)?$/.exec(folded);
   if (typeDelete?.[1]?.trim()) {
     return { intent: 'mutate_type_delete', typeQuery: typeDelete[1].trim() };
@@ -511,7 +635,10 @@ export function mergePendingDraftWithIntent(
   // intent matches (e.g. correcting the product in a second delete request).
   // Keep merging only short slot replies such as "25 gram" or "çeyrek altın".
   const message = foldTurkishForSearch(userMessage || '');
-  if (message && /\b(sil|silmek|ekle|eklemek|birak|birakti|verdi|iade|geri al|listele|goster|bakiye|emanet|borc)\b/.test(message)) {
+  const isPhoneFollowUp = draft.intent === 'mutate_customer_add' &&
+    (/^(evet|hayir|olur|istemiyorum|gerek yok|ekleyelim)\b/.test(message) ||
+      /\b(telefon|numara|cep)\b/.test(message) || /^[+\d\s().-]{10,}$/.test(userMessage || ''));
+  if (!isPhoneFollowUp && message && /\b(sil|silmek|ekle|eklemek|birak|birakti|verdi|iade|geri al|listele|goster|bakiye|emanet|borc)\b/.test(message)) {
     const incomingType = (incoming.typeQuery || '').trim();
     const draftType = (draft.typeQuery || '').trim();
     if (incomingType && draftType && foldTurkishForSearch(incomingType) !== foldTurkishForSearch(draftType)) {
@@ -575,7 +702,10 @@ export function mergePendingDraftWithIntent(
     limit: incoming.limit ?? draft.limit,
     newCustomer: incoming.newCustomer
       ? { ...draft.newCustomer, ...incoming.newCustomer }
-      : draft.newCustomer,
+      : draft.newCustomer
+        ? { ...draft.newCustomer }
+        : undefined,
+    customerPhonePreference: incoming.customerPhonePreference || draft.customerPhonePreference,
     updatedCustomer: incoming.updatedCustomer
       ? { ...draft.updatedCustomer, ...incoming.updatedCustomer }
       : draft.updatedCustomer,
@@ -2468,6 +2598,15 @@ export function evaluateKatipIntent(params: {
       return {
         kind: 'validation_error',
         message: `"${ad} ${soyad}" adında kayıtlı bir müşteri zaten mevcut.`,
+      };
+    }
+
+    if (!(intent.newCustomer?.telefon || '').trim() && intent.customerPhonePreference !== 'no') {
+      return {
+        kind: 'clarification_needed',
+        message: intent.customerPhonePreference === 'yes'
+          ? `${ad} ${soyad} için telefon numarasını yazın. Telefon eklemeden devam etmek için “hayır” diyebilirsiniz.`
+          : `${ad} ${soyad} müşterisinin telefon numarasını da eklemek ister misiniz? Varsa numarayı yazın; istemiyorsanız “hayır” deyin.`,
       };
     }
 

@@ -126,6 +126,8 @@ export interface ParsedKatipIntent {
     adres?: string;
     not?: string;
   };
+  /** Server-side response state for the optional phone-number question during customer creation. */
+  customerPhonePreference?: 'yes' | 'no';
   updatedCustomer?: {
     ad?: string;
     soyad?: string;
